@@ -16,7 +16,7 @@ struct SkillSidebarView: View {
         List(selection: $state.selectedFilter) {
             Section("Library") {
                 libraryRow("全部 Skills", systemImage: "books.vertical", filter: .all, count: stats.totalCount)
-                libraryRow("已挂载", systemImage: "link", filter: .active, count: stats.activeCount)
+                libraryRow("已挂载", systemImage: "checkmark.circle", filter: .active, count: stats.activeCount)
                 libraryRow("仅存底", systemImage: "archivebox", filter: .stored, count: stats.storedCount)
                 unmanagedRow
             }

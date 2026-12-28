@@ -25,7 +25,6 @@ final class LiveAppStateTests: XCTestCase {
         XCTAssertNil(mock.vaultService)
         XCTAssertFalse(mock.isLiveMode)
         XCTAssertEqual(mock.vaultRootPath, "~/.skill-vault")
-        XCTAssertTrue(mock.danglingSymlinks.isEmpty)
 
         mock.revealInFinder(skillID: "pdf-form-filler")
         XCTAssertEqual(mock.toastMessage, "将在 M4 接入 Finder 打开")
@@ -33,8 +32,6 @@ final class LiveAppStateTests: XCTestCase {
         XCTAssertEqual(mock.toastMessage, "将在 M4 接入编辑器打开")
         mock.openVaultInFinder()
         mock.openTrashInFinder()
-        mock.healDanglingSymlinks()
-        XCTAssertEqual(mock.toastMessage, "内存态无法修复软链")
         XCTAssertEqual(mock.manifest.skills.count, 5)
 
         let empty = AppState.empty()
@@ -80,7 +77,7 @@ final class LiveAppStateTests: XCTestCase {
     }
 
     @MainActor
-    func testIngestMountPersistHealAndConflicts() async throws {
+    func testIngestMountPersistAndConflicts() async throws {
         let vault = root.appendingPathComponent("vault", isDirectory: true)
         let tools = root.appendingPathComponent("tools", isDirectory: true)
         try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: true)
@@ -110,9 +107,12 @@ final class LiveAppStateTests: XCTestCase {
         XCTAssertEqual(vaultMarkdown, originalMarkdown)
         XCTAssertEqual(try String(contentsOf: vaultSkill.appendingPathComponent("SKILL.md"), encoding: .utf8), markdown)
         XCTAssertEqual(try String(contentsOf: vaultSkill.appendingPathComponent("notes.txt"), encoding: .utf8), "extra")
-        let links = SymlinkManager(vaultRootURL: vault)
-        XCTAssertTrue(links.isSymbolicLink(at: source))
+        guard case .directory = LStatEntry.at(source) else {
+            return XCTFail("adopted source must remain real directory")
+        }
+        XCTAssertFalse(LStatEntry.isSymbolicLink(source))
         XCTAssertTrue(state.manifest.skills["demo"]?.mountedTargets.contains("tools") == true)
+        XCTAssertEqual(state.manifest.skills["demo"]?.mountHealthByTargetID["tools"], .synced)
 
         state.updateUserSummary("  沙箱简介  ", for: "demo")
         state.updateUserNotes("  先看备注  ", for: "demo")
@@ -126,7 +126,7 @@ final class LiveAppStateTests: XCTestCase {
         state.toggleMount(skillID: "demo", targetID: "tools")
         XCTAssertNil(state.pendingConflictAlert)
         XCTAssertFalse(state.manifest.skills["demo"]?.mountedTargets.contains("tools") == true)
-        XCTAssertFalse(links.itemExistsIncludingDanglingSymlink(at: source))
+        XCTAssertNil(LStatEntry.at(source))
         XCTAssertTrue(FileManager.default.fileExists(atPath: vaultSkill.appendingPathComponent("SKILL.md").path))
         XCTAssertEqual(state.toastMessage, "已从 Tools 卸载")
 
@@ -142,33 +142,20 @@ final class LiveAppStateTests: XCTestCase {
         state.pendingConflictAlert = nil
         state.toggleMount(skillID: "demo", targetID: "tools")
         XCTAssertNil(state.pendingConflictAlert)
-        XCTAssertTrue(links.isSymbolicLink(at: source))
-        XCTAssertEqual(state.toastMessage, "已同步至 Tools")
+        guard case .directory = LStatEntry.at(source) else {
+            return XCTFail("remount must create real directory")
+        }
+        XCTAssertEqual(state.toastMessage, "已复制到 Tools")
 
         state.toggleMount(skillID: "demo", targetID: "missing-target")
         XCTAssertNil(state.pendingConflictAlert)
         XCTAssertNotNil(state.pendingErrorMessage)
         state.pendingErrorMessage = nil
 
-        let dangling = tools.appendingPathComponent("broken")
-        try FileManager.default.createSymbolicLink(
-            at: dangling,
-            withDestinationURL: root.appendingPathComponent("missing-skill")
-        )
-        state.scanFromDisk(presentSheetIfDiscoveriesFound: false)
-        await waitUntilIdle(state)
-        XCTAssertTrue(state.danglingSymlinks.contains { $0.lastPathComponent == "broken" })
-        state.healDanglingSymlinks()
-        XCTAssertEqual(state.toastMessage, "已清理 1 个悬空软链")
-        await waitUntilIdle(state)
-        XCTAssertFalse(links.itemExistsIncludingDanglingSymlink(at: dangling))
-        XCTAssertFalse(state.danglingSymlinks.contains { $0.lastPathComponent == "broken" })
-        XCTAssertTrue(FileManager.default.fileExists(atPath: vaultSkill.appendingPathComponent("SKILL.md").path))
-
         state.removeAllMounts(skillID: "demo")
-        XCTAssertEqual(state.toastMessage, "已移除 1 处软链")
+        XCTAssertEqual(state.toastMessage, "已卸载 1 处目标副本")
         XCTAssertTrue(state.manifest.skills["demo"]?.mountedTargets.isEmpty == true)
-        XCTAssertFalse(links.itemExistsIncludingDanglingSymlink(at: source))
+        XCTAssertNil(LStatEntry.at(source))
         XCTAssertEqual(try String(contentsOf: vaultSkill.appendingPathComponent("notes.txt"), encoding: .utf8), "extra")
 
         let projects = root.appendingPathComponent("Projects", isDirectory: true)
@@ -185,13 +172,10 @@ final class LiveAppStateTests: XCTestCase {
 
         let customTools = root.appendingPathComponent("custom-tools", isDirectory: true)
         try FileManager.default.createDirectory(at: customTools, withIntermediateDirectories: true)
-        state.addCustomGlobalTarget(name: "Local Tools", path: customTools.path, mountMode: .copy)
+        state.addCustomGlobalTarget(name: "Local Tools", path: customTools.path)
         let custom = try XCTUnwrap(state.manifest.scanTargets.first { $0.name == "Local Tools" })
         XCTAssertEqual(custom.type, .global)
-        XCTAssertEqual(custom.mountMode, .copy)
         XCTAssertTrue(custom.id.hasPrefix("global-"))
-        state.updateTargetMountMode(id: custom.id, mode: .symlink)
-        XCTAssertEqual(state.manifest.scanTargets.first { $0.id == custom.id }?.mountMode, .symlink)
         state.selectedFilter = .target(custom.id)
         state.removeTarget(id: custom.id)
         XCTAssertFalse(state.manifest.scanTargets.contains { $0.id == custom.id })
@@ -225,12 +209,12 @@ final class LiveAppStateTests: XCTestCase {
     }
 
     @MainActor
-    func testDuplicateNativeNameAndCopyDrift() async throws {
+    func testDuplicateNativeNameDriftBidirectionalSyncAndTrashUnmount() async throws {
         let vault = root.appendingPathComponent("vault", isDirectory: true)
         let tools = root.appendingPathComponent("tools", isDirectory: true)
         try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: true)
-        _ = try writeSkill(at: vault.appendingPathComponent("alpha"), name: "same", body: "alpha")
+        _ = try writeSkill(at: vault.appendingPathComponent("alpha"), name: "same", body: "alpha-v1")
         _ = try writeSkill(at: vault.appendingPathComponent("beta"), name: "same", body: "beta")
 
         let state = try makeState(vault: vault, target: tools)
@@ -238,74 +222,50 @@ final class LiveAppStateTests: XCTestCase {
         await waitUntilIdle(state)
         XCTAssertNotNil(state.manifest.skills["alpha"])
         XCTAssertNotNil(state.manifest.skills["beta"])
-        XCTAssertEqual(state.manifest.skills["alpha"]?.nativeName, "same")
 
         state.toggleMount(skillID: "alpha", targetID: "tools")
         XCTAssertNil(state.pendingConflictAlert)
-        XCTAssertTrue(state.manifest.skills["alpha"]?.mountedTargets.contains("tools") == true)
+        XCTAssertEqual(state.manifest.skills["alpha"]?.mountHealthByTargetID["tools"], .synced)
 
         state.toggleMount(skillID: "beta", targetID: "tools")
         XCTAssertEqual(state.pendingConflictAlert?.targetName, "Tools")
         XCTAssertTrue(state.pendingConflictAlert?.reason.contains("alpha") == true)
-        XCTAssertFalse(state.manifest.skills["beta"]?.mountedTargets.contains("tools") == true)
-        let betaLink = tools.appendingPathComponent("beta")
-        XCTAssertFalse(SymlinkManager(vaultRootURL: vault).itemExistsIncludingDanglingSymlink(at: betaLink))
+        XCTAssertNil(LStatEntry.at(tools.appendingPathComponent("beta")))
 
-        state.pendingConflictAlert = nil
-        state.toggleMount(skillID: "alpha", targetID: "tools")
-        guard let index = state.manifest.scanTargets.firstIndex(where: { $0.id == "tools" }) else {
-            return XCTFail("missing target")
+        let copyMarkdown = tools.appendingPathComponent("alpha/SKILL.md")
+        try Data("---\nname: same\ndescription: hello\n---\nlocal-changed\n".utf8).write(to: copyMarkdown)
+        state.scanFromDisk(presentSheetIfDiscoveriesFound: false)
+        await waitUntilIdle(state)
+        XCTAssertEqual(state.manifest.skills["alpha"]?.mountHealthByTargetID["tools"], .drifted)
+
+        state.openMountedDriftDiff(skillID: "alpha", targetID: "tools")
+        let diffDeadline = Date().addingTimeInterval(5)
+        while state.isLoadingConflictDiff && Date() < diffDeadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
         }
-        state.manifest.scanTargets[index].mountMode = .copy
-        try state.vaultService?.saveManifest(state.manifest)
-        state.toggleMount(skillID: "alpha", targetID: "tools")
-        XCTAssertNil(state.pendingConflictAlert)
-        XCTAssertEqual(state.manifest.skills["alpha"]?.mountHealthByTargetID["tools"], .copySynced)
-        let copyMarkdown = tools.appendingPathComponent("alpha").appendingPathComponent("SKILL.md")
-        try Data("---\nname: same\n---\nchanged\n".utf8).write(to: copyMarkdown)
-        let vaultMarkdown = try String(
-            contentsOf: vault.appendingPathComponent("alpha").appendingPathComponent("SKILL.md"),
-            encoding: .utf8
+        XCTAssertEqual(state.activeConflictDiffContext, .mountedDrift(skillID: "alpha", targetID: "tools", targetName: "Tools"))
+        XCTAssertTrue(state.activeConflictDiff?.hasDifferences == true)
+
+        state.pullTargetToVault(skillID: "alpha", targetID: "tools")
+        await waitUntilIdle(state)
+        XCTAssertNil(state.activeConflictDiffContext)
+        XCTAssertEqual(state.manifest.skills["alpha"]?.mountHealthByTargetID["tools"], .synced)
+        XCTAssertTrue(
+            try String(contentsOf: vault.appendingPathComponent("alpha/SKILL.md"), encoding: .utf8).contains("local-changed")
         )
+
+        try Data("---\nname: same\ndescription: hello\n---\ndrift-again\n".utf8).write(to: copyMarkdown)
         state.toggleMount(skillID: "alpha", targetID: "tools")
-        XCTAssertNotNil(state.pendingConflictAlert)
-        XCTAssertTrue(state.pendingConflictAlert?.reason.contains("不一致") == true)
-        XCTAssertTrue(state.manifest.skills["alpha"]?.mountedTargets.contains("tools") == true)
+        XCTAssertEqual(state.pendingDriftedUnmount?.skillID, "alpha")
+        XCTAssertEqual(state.pendingDriftedUnmount?.targetID, "tools")
         XCTAssertTrue(FileManager.default.fileExists(atPath: copyMarkdown.path))
-        XCTAssertTrue(vaultMarkdown.contains("alpha"))
-    }
 
-    func testUnmountRemovesRenameCoexistAlias() throws {
-        let vault = root.appendingPathComponent("vault", isDirectory: true)
-        let tools = root.appendingPathComponent("tools", isDirectory: true)
-        let skill = vault.appendingPathComponent("pdf-v2", isDirectory: true)
-        try FileManager.default.createDirectory(at: skill, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: true)
-        let markdown = "---\nname: pdf\n---\noriginal\n"
-        try markdown.write(to: skill.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
-
-        let alias = tools.appendingPathComponent("pdf")
-        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: skill)
-        let outside = tools.appendingPathComponent("outside")
-        try FileManager.default.createSymbolicLink(at: outside, withDestinationURL: root)
-        let named = tools.appendingPathComponent("pdf-v2")
-
-        let manager = SymlinkManager(vaultRootURL: vault)
-        let target = MountTarget(
-            id: "tools",
-            name: "Tools",
-            path: tools.path,
-            type: .project,
-            mountMode: .symlink
-        )
-        XCTAssertFalse(manager.itemExistsIncludingDanglingSymlink(at: named))
-        try manager.unmount(skillFolderName: "pdf-v2", from: target)
-        XCTAssertFalse(manager.itemExistsIncludingDanglingSymlink(at: alias))
-        XCTAssertTrue(manager.isSymbolicLink(at: outside))
-        XCTAssertEqual(try String(contentsOf: skill.appendingPathComponent("SKILL.md"), encoding: .utf8), markdown)
-
-        try manager.unmount(skillFolderName: "pdf-v2", from: target)
-        XCTAssertTrue(manager.isSymbolicLink(at: outside))
+        state.confirmTrashAndUnmount(skillID: "alpha", targetID: "tools")
+        await waitUntilIdle(state)
+        XCTAssertNil(state.pendingDriftedUnmount)
+        XCTAssertNil(LStatEntry.at(tools.appendingPathComponent("alpha")))
+        XCTAssertFalse(state.manifest.skills["alpha"]?.mountedTargets.contains("tools") == true)
+        XCTAssertFalse(try TrashService(vaultRootURL: vault).listItems().isEmpty)
     }
 
     @MainActor
@@ -315,7 +275,6 @@ final class LiveAppStateTests: XCTestCase {
         try FileManager.default.createDirectory(at: vault, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: true)
 
-        // 1. 单目录项目：含 .claude/skills 下的一个 Skill
         let webApp = root.appendingPathComponent("web-app", isDirectory: true)
         let webSkillDir = webApp.appendingPathComponent(".claude/skills/web-helper", isDirectory: true)
         let originalMarkdown = try writeSkill(at: webSkillDir, name: "web-helper", body: "project skill")
@@ -332,14 +291,12 @@ final class LiveAppStateTests: XCTestCase {
         XCTAssertEqual(state.discoveries.map(\.folderName), ["web-helper"])
         XCTAssertTrue(state.isPresentingScanSheet)
 
-        // 重复添加同一项目不重复写入
         state.isPresentingScanSheet = false
         state.beginAddingLocalProject(at: webApp)
         await waitUntilIdle(state)
         XCTAssertEqual(state.projectTargets.count, 1)
         XCTAssertEqual(state.toastMessage, "该本地项目已在列表中")
 
-        // 2. 多目录项目：同时含 .claude/skills 与 .cursor/skills
         let multiApp = root.appendingPathComponent("multi-app", isDirectory: true)
         try FileManager.default.createDirectory(
             at: multiApp.appendingPathComponent(".claude/skills", isDirectory: true),
@@ -355,14 +312,12 @@ final class LiveAppStateTests: XCTestCase {
         let multiNames = Set(state.projectTargets.filter { $0.name.hasPrefix("multi-app") }.map(\.name))
         XCTAssertEqual(multiNames, ["multi-app (Claude Code)", "multi-app (Cursor)"])
 
-        // 3. 直接选中某个 skills 目录本身也能识别并反推项目名
         let directAppSkills = root.appendingPathComponent("direct-app/.codex/skills", isDirectory: true)
         try FileManager.default.createDirectory(at: directAppSkills, withIntermediateDirectories: true)
         state.beginAddingLocalProject(at: directAppSkills)
         await waitUntilIdle(state)
         XCTAssertTrue(state.projectTargets.contains { $0.name == "direct-app" && $0.path == directAppSkills.standardizedFileURL.path })
 
-        // 4. 移除本地项目只移除配置，绝不删除磁盘目录与 SKILL.md
         state.removeLocalProject(id: webTarget.id)
         XCTAssertFalse(state.projectTargets.contains { $0.id == webTarget.id })
         XCTAssertEqual(
@@ -385,20 +340,17 @@ final class LiveAppStateTests: XCTestCase {
         state.scanFromDisk(presentSheetIfDiscoveriesFound: false)
         await waitUntilIdle(state)
 
-        // 拒绝添加中心库或其子目录
         state.beginAddingLocalProject(at: vault)
         XCTAssertNil(state.pendingLocalProjectSetup)
         XCTAssertTrue(state.projectTargets.isEmpty)
         XCTAssertEqual(state.toastMessage, LocalProjectDirectoryError.insideVault.localizedDescription)
 
-        // 选中无 skills 目录的空项目 -> 弹出创建配置
         let emptyApp = root.appendingPathComponent("empty-app", isDirectory: true)
         try FileManager.default.createDirectory(at: emptyApp, withIntermediateDirectories: true)
         state.beginAddingLocalProject(at: emptyApp)
         let setup = try XCTUnwrap(state.pendingLocalProjectSetup)
         XCTAssertEqual(setup.projectName, "empty-app")
 
-        // 拒绝越界路径与绝对路径
         XCTAssertFalse(state.confirmAddingLocalProject(projectURL: emptyApp, relativePath: "../escape", toolLabel: nil))
         XCTAssertNotNil(state.pendingErrorMessage)
         state.pendingErrorMessage = nil
@@ -406,7 +358,6 @@ final class LiveAppStateTests: XCTestCase {
         XCTAssertNotNil(state.pendingErrorMessage)
         state.pendingErrorMessage = nil
 
-        // 默认预设为 .agents/skills，确认创建后可直接挂载中心库里的 Skill
         XCTAssertEqual(LocalProjectSkillDirectoryPreset.all.first?.relativePath, ".agents/skills")
         XCTAssertTrue(state.confirmAddingLocalProject(projectURL: emptyApp, relativePath: ".agents/skills", toolLabel: "Agents"))
         await waitUntilIdle(state)
@@ -422,8 +373,40 @@ final class LiveAppStateTests: XCTestCase {
 
         state.toggleMount(skillID: "alpha", targetID: projectTarget.id)
         XCTAssertTrue(state.manifest.skills["alpha"]?.mountedTargets.contains(projectTarget.id) == true)
-        let mountedLink = expectedDir.appendingPathComponent("alpha")
-        XCTAssertTrue(SymlinkManager(vaultRootURL: vault).isSymbolicLink(at: mountedLink))
+        let mountedDir = expectedDir.appendingPathComponent("alpha")
+        guard case .directory = LStatEntry.at(mountedDir) else {
+            return XCTFail("project mount must create a real directory")
+        }
+        XCTAssertFalse(LStatEntry.isSymbolicLink(mountedDir))
+    }
+
+    @MainActor
+    func testLiveImportDeleteSkillAndProfileFilterFallback() async throws {
+        let vault = root.appendingPathComponent("vault", isDirectory: true)
+        let target = root.appendingPathComponent("claude", isDirectory: true)
+        let incoming = root.appendingPathComponent("incoming/brand-new", isDirectory: true)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        _ = try writeSkill(at: incoming, name: "brand-new", body: "newly imported")
+
+        let state = try makeState(vault: vault, target: target)
+        state.importLocalSkillDirectory(from: incoming)
+
+        XCTAssertEqual(state.selectedSkillID, "brand-new")
+        XCTAssertEqual(state.recentlyAddedSkillIDs, ["brand-new"])
+
+        state.addSkill("brand-new", toProfileNamed: "临时场景")
+        let createdProfile = try XCTUnwrap(state.manifest.profiles.first(where: { $0.name == "临时场景" }))
+        state.selectedFilter = .profile(createdProfile.id)
+
+        state.requestDeleteSkill(skillID: "brand-new")
+        let plan = try XCTUnwrap(state.pendingDeleteSkillPlan)
+        XCTAssertEqual(plan.profilesToDeleteIfEmptyNames, ["临时场景"])
+
+        state.confirmDeleteSkill(skillID: "brand-new")
+        XCTAssertNil(state.manifest.skills["brand-new"])
+        XCTAssertTrue(state.manifest.profiles.isEmpty)
+        XCTAssertEqual(state.selectedFilter, .all)
+        XCTAssertTrue(state.recentlyAddedSkillIDs.isEmpty)
     }
 
     @MainActor
@@ -435,8 +418,7 @@ final class LiveAppStateTests: XCTestCase {
                 id: "tools",
                 name: "Tools",
                 path: target.path,
-                type: .global,
-                mountMode: .symlink
+                type: .global
             ),
         ]
         state.manifest.scanRoots = []

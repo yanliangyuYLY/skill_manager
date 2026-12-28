@@ -3,7 +3,6 @@
 import XCTest
 @testable import SkillManager
 
-/// ARCHITECTURE.md 第 6.3 节的数据层契约测试。
 final class ModelsTests: XCTestCase {
     func testSampleManifestJSONRoundTrip() throws {
         let first = try decode(MockData.sampleManifestJSON)
@@ -33,7 +32,6 @@ final class ModelsTests: XCTestCase {
         XCTAssertNil(legacy.summaryBasedOnHash)
         XCTAssertNil(legacy.userNotes)
         XCTAssertNil(legacy.sourceURL)
-        // JSON 里写了 summary_source = manual，推导结果仍是原生。
         XCTAssertEqual(legacy.summarySource, .native)
         XCTAssertEqual(legacy.assetStatus, .stored)
         XCTAssertNil(legacy.currentSkillMarkdownHash)
@@ -82,7 +80,7 @@ final class ModelsTests: XCTestCase {
             XCTAssertFalse(text.contains("summarySource"))
             XCTAssertFalse(text.contains("effectiveSummary"))
             XCTAssertFalse(text.contains("assetStatus"))
-            XCTAssertTrue(text.contains("\"mount_mode\""))
+            XCTAssertFalse(text.contains("\"mount_mode\""))
             XCTAssertFalse(text.contains("mountMode"))
             XCTAssertTrue(text.contains("https://github.com/example/pdf-skill"))
         }
@@ -90,8 +88,8 @@ final class ModelsTests: XCTestCase {
         let text = String(decoding: fromSample, as: UTF8.self)
         XCTAssertFalse(text.contains("RAW_SKILL_MARKDOWN_SENTINEL"))
         XCTAssertFalse(text.contains("sentinel-fill.py"))
-        XCTAssertFalse(text.contains("目标路径已存在同名实体目录"))
-        XCTAssertFalse(text.contains("dangling"))
+        XCTAssertFalse(text.contains("目标路径已被非目录实体或遗留软链占用"))
+        XCTAssertFalse(text.contains("drifted"))
 
         let decoded = try VaultManifestCodec.decode(from: fromSample)
         let pdf = try XCTUnwrap(decoded.skills["pdf-form-filler"])
@@ -255,23 +253,22 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(makeSkill(mountedTargets: []).assetStatus, .stored)
         XCTAssertTrue(MockData.sampleDiscoveries.allSatisfy { $0.assetStatus == .unmanaged })
 
-        XCTAssertFalse(MountHealth.healthy.isIssue)
-        XCTAssertFalse(MountHealth.copySynced.isIssue)
+        XCTAssertFalse(MountHealth.synced.isIssue)
         XCTAssertFalse(MountHealth.unmounted.isIssue)
-        XCTAssertTrue(MountHealth.dangling.isIssue)
-        XCTAssertTrue(MountHealth.conflict(reason: "目标路径已存在同名实体目录").isIssue)
+        XCTAssertTrue(MountHealth.drifted.isIssue)
+        XCTAssertTrue(MountHealth.conflict(reason: "目标路径已被非目录实体或遗留软链占用").isIssue)
 
         let skills = Dictionary(uniqueKeysWithValues: MockData.sampleSkills.map { ($0.id, $0) })
         XCTAssertEqual(skills["pdf-form-filler"]?.assetStatus, .active)
-        XCTAssertEqual(skills["pdf-form-filler"]?.mountHealthByTargetID["claude-global"], .healthy)
+        XCTAssertEqual(skills["pdf-form-filler"]?.mountHealthByTargetID["claude-global"], .synced)
         XCTAssertEqual(skills["git-release-notes"]?.assetStatus, .stored)
         XCTAssertEqual(skills["git-release-notes"]?.summarySource, .native)
         XCTAssertEqual(skills["git-release-notes"]?.isUsingNativeFallback, true)
         XCTAssertEqual(skills["figma-token-sync"]?.assetStatus, .active)
-        XCTAssertEqual(skills["figma-token-sync"]?.mountHealthByTargetID["claude-global"], .dangling)
+        XCTAssertEqual(skills["figma-token-sync"]?.mountHealthByTargetID["claude-global"], .drifted)
         XCTAssertEqual(
             skills["figma-token-sync"]?.mountHealthByTargetID["cursor-global"],
-            .conflict(reason: "目标路径已存在同名实体目录")
+            .conflict(reason: "目标路径已被非目录实体或遗留软链占用")
         )
         XCTAssertEqual(skills["figma-token-sync"]?.mountHealthByTargetID["claude-global"]?.isIssue, true)
         XCTAssertEqual(skills["figma-token-sync"]?.mountHealthByTargetID["cursor-global"]?.isIssue, true)
@@ -298,7 +295,7 @@ final class ModelsTests: XCTestCase {
             "Cursor (Global)",
             "Codex (Global)",
         ])
-        XCTAssertTrue(presets.allSatisfy { $0.type == .global && $0.mountMode == .symlink })
+        XCTAssertTrue(presets.allSatisfy { $0.type == .global })
 
         let empty = VaultManifest.defaultEmpty()
         XCTAssertEqual(empty.version, "1.0")

@@ -7,23 +7,17 @@ enum TargetType: String, Codable, CaseIterable, Hashable, Sendable {
     case project
 }
 
-enum MountMode: String, Codable, CaseIterable, Hashable, Sendable {
-    case symlink
-    case copy
-}
-
 enum MountHealth: Hashable, Sendable {
-    case healthy
-    case copySynced
+    case synced
     case unmounted
-    case dangling
+    case drifted
     case conflict(reason: String)
 
     var isIssue: Bool {
         switch self {
-        case .dangling, .conflict:
+        case .drifted, .conflict:
             return true
-        case .healthy, .copySynced, .unmounted:
+        case .synced, .unmounted:
             return false
         }
     }
@@ -34,7 +28,6 @@ struct MountTarget: Identifiable, Codable, Hashable, Sendable {
     var name: String
     var path: String
     var type: TargetType
-    var mountMode: MountMode
 
     var expandedURL: URL {
         let expanded = (path as NSString).expandingTildeInPath
@@ -46,6 +39,5 @@ struct MountTarget: Identifiable, Codable, Hashable, Sendable {
         case name
         case path
         case type
-        case mountMode = "mount_mode"
     }
 }

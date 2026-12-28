@@ -35,7 +35,6 @@ final class MCPServerTests: XCTestCase {
         let serverInfo = try XCTUnwrap(initResult["serverInfo"] as? [String: Any])
         XCTAssertEqual(serverInfo["name"] as? String, SkillManagerMCPServer.serverName)
 
-        // 通知不返回响应
         let notifData = try JSONSerialization.data(withJSONObject: [
             "jsonrpc": "2.0",
             "method": "notifications/initialized",
@@ -65,6 +64,9 @@ final class MCPServerTests: XCTestCase {
             "set_target_skills",
             "clear_target_skills",
             "apply_profile",
+            "add_skill",
+            "delete_skill",
+            "update_skill_profiles",
             "list_skills_needing_summary",
             "get_skill_markdown",
             "update_skill_summaries",
@@ -153,7 +155,6 @@ final class MCPServerTests: XCTestCase {
         let expectedHash = SkillHashing.sha256Hex(of: beforeData)
         let server = SkillManagerMCPServer(vaultRootURL: vault)
 
-        // 数组格式：清洗、对齐哈希、保护手写简介、拒绝未知与空简介
         let report = try callToolJSON(
             server,
             name: "update_skill_summaries",
@@ -178,7 +179,6 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(reloaded.skills["a-manual"]?.userSummary, "保留手写简介")
         XCTAssertEqual(try Data(contentsOf: skillMDURL), beforeData)
 
-        // 对象字典格式 + 显式允许覆盖手写
         let overwriteReport = try callToolJSON(
             server,
             name: "update_skill_summaries",
@@ -295,6 +295,12 @@ final class MCPServerTests: XCTestCase {
         XCTAssertTrue(groupOnly.contains("list_skills_for_grouping"))
         XCTAssertTrue(groupOnly.contains("upsert_skill_profiles"))
         XCTAssertFalse(groupOnly.contains("get_skill_markdown"))
+
+        XCTAssertEqual(SummaryPromptBuilder.sanitizeSummary("  简介：「自动整理\n代码提交」  "), "自动整理 代码提交")
+        XCTAssertEqual(SummaryPromptBuilder.sanitizeSummary("Summary: \"Check SQL\""), "Check SQL")
+        XCTAssertEqual(SummaryPromptBuilder.sanitizeSummary("摘要："), "")
+        let longInput = String(repeating: "测", count: 150)
+        XCTAssertEqual(SummaryPromptBuilder.sanitizeSummary(longInput).count, SummaryPromptBuilder.maxSummaryCharacters)
     }
 
     func testListSkillsForGroupingAndUpsertUnboundProfilesWithoutTouchingTags() throws {
@@ -334,7 +340,6 @@ final class MCPServerTests: XCTestCase {
         XCTAssertTrue(warnings[0].contains("ghost-skill"))
 
         let afterUpsert = try service.loadManifest()
-        // 不改动任何 Skill 的 tags
         XCTAssertEqual(afterUpsert.skills["f-fresh"]?.tags, ["手动保留标签"])
         XCTAssertEqual(afterUpsert.skills["m-missing"]?.tags, [])
 
@@ -347,7 +352,6 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(existingUpdated.targetID, "claude-global")
         XCTAssertEqual(existingUpdated.skillIDs, ["a-manual", "z-stale"])
 
-        // replace_unmatched_profiles: true 时仅保留本次提交名单
         let replaced = try callToolJSON(
             server,
             name: "upsert_skill_profiles",
@@ -374,7 +378,6 @@ final class MCPServerTests: XCTestCase {
 
         let state = AppState(
             vaultService: service,
-            secretStore: InMemorySecretStore(),
             userDefaults: defaults,
             fileWatcher: watcher,
             watchDebounceNanoseconds: 30_000_000,
@@ -384,7 +387,6 @@ final class MCPServerTests: XCTestCase {
         state.startFileWatcherIfNeeded()
         XCTAssertNil(state.manifest.skills["m-missing"]?.aiSummary)
 
-        // 模拟外部 AI 工具通过 MCP 写回简介与智能分组场景预设
         let mcp = SkillManagerMCPServer(vaultService: service)
         let result = try callToolJSON(
             mcp,
@@ -407,7 +409,6 @@ final class MCPServerTests: XCTestCase {
         )
         XCTAssertEqual(profileResult["created_count"] as? Int, 1)
 
-        // 模拟 FSEvents 捕获到外部写入 vault-manifest.json
         watcher.emit(paths: [service.manifestURL.path])
         try await Task.sleep(nanoseconds: 150_000_000)
 
@@ -426,7 +427,6 @@ final class MCPServerTests: XCTestCase {
         var manifest = try service.loadManifest()
         try service.mount(skillID: "f-fresh", to: "claude-global", in: &manifest)
 
-        // 在目标目录放置一个未纳管的野生实体目录
         let wildDir = globalTargetDir.appendingPathComponent("wild-local", isDirectory: true)
         try FileManager.default.createDirectory(at: wildDir, withIntermediateDirectories: true)
         try Data("# wild\n未纳管".utf8).write(to: wildDir.appendingPathComponent("SKILL.md"))
@@ -444,7 +444,6 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(claude["unmanaged_folders"] as? [String], ["wild-local"])
         XCTAssertEqual((targetsPayload["profiles"] as? [[String: Any]])?.count, 2)
 
-        // 过滤：only_mounted + target_id
         let mountedOnly = try callToolJSON(
             server,
             name: "list_skills",
@@ -453,7 +452,6 @@ final class MCPServerTests: XCTestCase {
         let mountedItems = try XCTUnwrap(mountedOnly["skills"] as? [[String: Any]])
         XCTAssertEqual(mountedItems.compactMap { $0["skill_id"] as? String }, ["f-fresh"])
 
-        // 过滤：tag + query
         let byTag = try callToolJSON(server, name: "list_skills", arguments: ["tag": "前端"])
         let tagItems = try XCTUnwrap(byTag["skills"] as? [[String: Any]])
         XCTAssertEqual(tagItems.compactMap { $0["skill_id"] as? String }, ["f-fresh"])
@@ -467,7 +465,6 @@ final class MCPServerTests: XCTestCase {
         let (vault, globalTargetDir, _) = try makeVaultWithTargetsAndSkills()
         let server = SkillManagerMCPServer(vaultRootURL: vault)
 
-        // 1. dry_run 预览不修改磁盘
         let dryRun = try callToolJSON(
             server,
             name: "set_target_skills",
@@ -483,7 +480,6 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(dryRun["missing_skill_ids"] as? [String], ["missing-id"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: globalTargetDir.appendingPathComponent("f-fresh").path))
 
-        // 2. add 增量挂载
         let added = try callToolJSON(
             server,
             name: "set_target_skills",
@@ -498,7 +494,6 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(added["final_mounted_skill_ids"] as? [String], ["f-fresh"])
         XCTAssertTrue(FileManager.default.fileExists(atPath: globalTargetDir.appendingPathComponent("f-fresh").path))
 
-        // 3. exact 替换为另一批（先卸 f-fresh 再挂 a-manual 与 m-missing）
         let exact = try callToolJSON(
             server,
             name: "set_target_skills",
@@ -513,10 +508,8 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(exact["mounted"] as? [String], ["a-manual", "m-missing"])
         XCTAssertEqual(exact["final_mounted_skill_ids"] as? [String], ["a-manual", "m-missing"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: globalTargetDir.appendingPathComponent("f-fresh").path))
-        // 中心库原目录完整保留
         XCTAssertTrue(FileManager.default.fileExists(atPath: vault.appendingPathComponent("f-fresh/SKILL.md").path))
 
-        // 4. remove 移除单个
         let removed = try callToolJSON(
             server,
             name: "set_target_skills",
@@ -530,7 +523,6 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(removed["unmounted"] as? [String], ["m-missing"])
         XCTAssertEqual(removed["final_mounted_skill_ids"] as? [String], ["a-manual"])
 
-        // 5. 同目标相同 nativeName 冲突拦截：再加一个与 f-fresh 磁盘解析后 nativeName 相同的 Skill
         let service = VaultService(vaultRootURL: vault)
         _ = try writeSkill("f-fresh-v2", markdown: "---\nname: f-fresh\n---\n# fresh v2", in: vault)
         var manifest = try service.loadManifest()
@@ -563,7 +555,6 @@ final class MCPServerTests: XCTestCase {
         try service.mount(skillID: "f-fresh", to: "claude-global", in: &manifest)
         try service.mount(skillID: "a-manual", to: "claude-global", in: &manifest)
 
-        // 放入一个未纳管的野生实体目录
         let wildDir = globalTargetDir.appendingPathComponent("wild-keep", isDirectory: true)
         try FileManager.default.createDirectory(at: wildDir, withIntermediateDirectories: true)
         let wildFile = wildDir.appendingPathComponent("SKILL.md")
@@ -571,7 +562,6 @@ final class MCPServerTests: XCTestCase {
 
         let server = SkillManagerMCPServer(vaultRootURL: vault)
 
-        // dry_run 预览
         let preview = try callToolJSON(
             server,
             name: "clear_target_skills",
@@ -582,7 +572,6 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual((preview["skipped_unmanaged"] as? [[String: Any]])?.count, 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: globalTargetDir.appendingPathComponent("f-fresh").path))
 
-        // 真正一键卸载
         let cleared = try callToolJSON(
             server,
             name: "clear_target_skills",
@@ -593,7 +582,6 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(cleared["unmounted_count"] as? Int, 2)
         XCTAssertEqual(cleared["remaining_mounted_skill_ids"] as? [String], [])
 
-        // 软链已卸，中心库真身和野生目录均完整保留
         XCTAssertFalse(FileManager.default.fileExists(atPath: globalTargetDir.appendingPathComponent("f-fresh").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: globalTargetDir.appendingPathComponent("a-manual").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: vault.appendingPathComponent("f-fresh/SKILL.md").path))
@@ -608,7 +596,6 @@ final class MCPServerTests: XCTestCase {
         let (vault, _, projectTargetDir) = try makeVaultWithTargetsAndSkills()
         let server = SkillManagerMCPServer(vaultRootURL: vault)
 
-        // 1. 绑定了目标的预设：dry_run 预览
         let plan = try callToolJSON(
             server,
             name: "apply_profile",
@@ -622,7 +609,6 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(plan["target_id"] as? String, "claude-global")
         XCTAssertEqual(plan["to_mount"] as? [String], ["a-manual", "f-fresh"])
 
-        // 2. 未绑定目标的预设：通过预设名称 + target_id 覆盖应用到项目目标
         let applied = try callToolJSON(
             server,
             name: "apply_profile",
@@ -638,7 +624,6 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(applied["final_mounted_skill_ids"] as? [String], ["m-missing"])
         XCTAssertTrue(FileManager.default.fileExists(atPath: projectTargetDir.appendingPathComponent("m-missing").path))
 
-        // 3. 未绑定目标且未传 target_id 时返回错误
         let missingTarget = try callToolResult(
             server,
             name: "apply_profile",
@@ -647,7 +632,169 @@ final class MCPServerTests: XCTestCase {
         XCTAssertEqual(missingTarget["isError"] as? Bool, true)
     }
 
-    // MARK: - Fixtures
+    func testAddSkillTwoStepGuidanceAndOneStepWithSummaryAndProfiles() throws {
+        let (vault, globalTargetDir, _) = try makeVaultWithTargetsAndSkills()
+        let server = SkillManagerMCPServer(vaultRootURL: vault)
+
+        let externalRoot = sandbox.appendingPathComponent("external-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: externalRoot, withIntermediateDirectories: true)
+        let incomingA = externalRoot.appendingPathComponent("sql-helper", isDirectory: true)
+        _ = try writeSkill("sql-helper", markdown: "---\nname: sql-helper\ndescription: SQL tuning\n---\n优化 SQL 查询执行计划", in: externalRoot)
+
+        let addedA = try callToolJSON(
+            server,
+            name: "add_skill",
+            arguments: [
+                "source_path": incomingA.path,
+            ]
+        )
+        XCTAssertEqual(addedA["skill_id"] as? String, "sql-helper")
+        XCTAssertEqual(addedA["needs_summary"] as? Bool, true)
+        XCTAssertEqual(addedA["needs_profile_assignment"] as? Bool, true)
+        XCTAssertTrue((addedA["markdown"] as? String)?.contains("优化 SQL 查询执行计划") == true)
+        let nextSteps = try XCTUnwrap(addedA["recommended_next_steps"] as? [String])
+        XCTAssertEqual(nextSteps.count, 2)
+
+        _ = try callToolJSON(
+            server,
+            name: "update_skill_summaries",
+            arguments: [
+                "summaries": [
+                    ["skill_id": "sql-helper", "ai_summary": "分析并优化复杂 SQL 查询执行计划与索引设计"],
+                ],
+            ]
+        )
+        let membership = try callToolJSON(
+            server,
+            name: "update_skill_profiles",
+            arguments: [
+                "skill_id": "sql-helper",
+                "add_to_profiles": ["前端开发组", "数据库专项"],
+            ]
+        )
+        XCTAssertEqual(membership["added_profiles"] as? [String], ["前端开发组"])
+        XCTAssertEqual(membership["created_profiles"] as? [String], ["数据库专项"])
+
+        let incomingB = externalRoot.appendingPathComponent("docker-lint", isDirectory: true)
+        _ = try writeSkill("docker-lint", markdown: "---\nname: docker-lint\ndescription: Lint Dockerfiles\n---\n检查 Dockerfile 安全与分层缓存", in: externalRoot)
+
+        let addedB = try callToolJSON(
+            server,
+            name: "add_skill",
+            arguments: [
+                "source_path": incomingB.path,
+                "ai_summary": "检查 Dockerfile 最佳实践与镜像构建缓存问题",
+                "profile_names": ["前端开发组"],
+                "mount_target_ids": ["claude-global"],
+            ]
+        )
+        XCTAssertEqual(addedB["skill_id"] as? String, "docker-lint")
+        XCTAssertEqual(addedB["needs_summary"] as? Bool, false)
+        XCTAssertEqual(addedB["needs_profile_assignment"] as? Bool, false)
+        XCTAssertEqual(addedB["ai_summary"] as? String, "检查 Dockerfile 最佳实践与镜像构建缓存问题")
+        XCTAssertEqual(addedB["newly_mounted_targets"] as? [String], ["claude-global"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: globalTargetDir.appendingPathComponent("docker-lint/SKILL.md").path))
+
+        let reloaded = try VaultService(vaultRootURL: vault).loadManifest()
+        let frontendProfile = try XCTUnwrap(reloaded.profiles.first(where: { $0.name == "前端开发组" }))
+        XCTAssertEqual(Set(frontendProfile.skillIDs), Set(["f-fresh", "a-manual", "sql-helper", "docker-lint"]))
+        let dbProfile = try XCTUnwrap(reloaded.profiles.first(where: { $0.name == "数据库专项" }))
+        XCTAssertEqual(dbProfile.targetID, "")
+        XCTAssertEqual(dbProfile.skillIDs, ["sql-helper"])
+    }
+
+    func testDeleteSkillDryRunDriftProtectionAndProfileCleanup() throws {
+        let (vault, globalTargetDir, _) = try makeVaultWithTargetsAndSkills()
+        let server = SkillManagerMCPServer(vaultRootURL: vault)
+
+        _ = try callToolJSON(
+            server,
+            name: "set_target_skills",
+            arguments: [
+                "target_id": "claude-global",
+                "skill_ids": ["m-missing"],
+                "mode": "add",
+            ]
+        )
+        let driftedFile = globalTargetDir.appendingPathComponent("m-missing/SKILL.md")
+        try Data("# local drift".utf8).write(to: driftedFile)
+
+        let dryRun = try callToolJSON(
+            server,
+            name: "delete_skill",
+            arguments: [
+                "skill_id": "m-missing",
+                "dry_run": true,
+            ]
+        )
+        XCTAssertEqual(dryRun["blocked_by_drift"] as? Bool, true)
+        XCTAssertEqual(dryRun["drifted_targets"] as? [String], ["claude-global"])
+        XCTAssertEqual(dryRun["profiles_to_delete_if_empty"] as? [String], ["通用预设"])
+
+        let blocked = try callToolResult(
+            server,
+            name: "delete_skill",
+            arguments: [
+                "skill_id": "m-missing",
+            ]
+        )
+        XCTAssertEqual(blocked["isError"] as? Bool, true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: vault.appendingPathComponent("m-missing/SKILL.md").path))
+
+        let deleted = try callToolJSON(
+            server,
+            name: "delete_skill",
+            arguments: [
+                "skill_id": "m-missing",
+                "trash_drifted_targets": true,
+            ]
+        )
+        XCTAssertEqual(deleted["trashed_drifted_targets"] as? [String], ["claude-global"])
+        XCTAssertEqual(deleted["removed_empty_profiles"] as? [String], ["通用预设"])
+        let trashedPath = try XCTUnwrap(deleted["trashed_vault_path"] as? String)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: trashedPath))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: vault.appendingPathComponent("m-missing").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: globalTargetDir.appendingPathComponent("m-missing").path))
+
+        let reloaded = try VaultService(vaultRootURL: vault).loadManifest()
+        XCTAssertNil(reloaded.skills["m-missing"])
+        XCTAssertFalse(reloaded.profiles.contains(where: { $0.name == "通用预设" }))
+    }
+
+    func testUpdateSkillProfilesRemovalDeletesEmptyProfile() throws {
+        let (vault, _, _) = try makeVaultWithTargetsAndSkills()
+        let server = SkillManagerMCPServer(vaultRootURL: vault)
+
+        let removed = try callToolJSON(
+            server,
+            name: "update_skill_profiles",
+            arguments: [
+                "skill_id": "m-missing",
+                "remove_from_profiles": ["通用预设"],
+            ]
+        )
+        XCTAssertEqual(removed["removed_empty_profiles"] as? [String], ["通用预设"])
+        XCTAssertEqual(removed["current_profiles"] as? [String], [])
+
+        let reloaded = try VaultService(vaultRootURL: vault).loadManifest()
+        XCTAssertFalse(reloaded.profiles.contains(where: { $0.name == "通用预设" }))
+        XCTAssertTrue(reloaded.profiles.contains(where: { $0.name == "前端开发组" }))
+    }
+
+    func testIncrementalPromptBuilderUsesUpdateSkillProfiles() {
+        let prompt = SummaryPromptBuilder.buildPrompt(
+            mode: .incrementalSummarizeAndAssign,
+            allSkills: MockData.sampleSkills,
+            candidates: [],
+            scope: .missingOnly,
+            vaultRootPath: "~/.skill-vault",
+            focusSkillIDs: ["git-release-notes"],
+            existingProfiles: MockData.sampleProfiles
+        )
+        XCTAssertTrue(prompt.contains("update_skill_profiles"))
+        XCTAssertTrue(prompt.contains("git-release-notes"))
+        XCTAssertTrue(prompt.contains("不要改动其他 Skill 的已有分组"))
+    }
 
     private func makeVaultWithTargetsAndSkills() throws -> (vault: URL, globalTarget: URL, projectTarget: URL) {
         let vault = try makeVaultWithSampleSkills()
@@ -663,15 +810,13 @@ final class MCPServerTests: XCTestCase {
                 id: "claude-global",
                 name: "Claude Code (Global)",
                 path: globalDir.path,
-                type: .global,
-                mountMode: .symlink
+                type: .global
             ),
             MountTarget(
                 id: "project-demo",
                 name: "demo-app",
                 path: projectDir.path,
-                type: .project,
-                mountMode: .symlink
+                type: .project
             ),
         ]
         manifest.skills["f-fresh"]?.tags = ["前端", "效率"]

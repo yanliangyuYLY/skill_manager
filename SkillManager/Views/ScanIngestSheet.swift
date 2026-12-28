@@ -49,19 +49,10 @@ struct ScanIngestSheet: View {
                     }
 
                     TableColumn("发现路径") { discovery in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(discovery.discoveredPath)
-                                .font(.caption.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            if let externalTarget = discovery.externalSymlinkTargetPath {
-                                Text("外部软链 → \(externalTarget)")
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.orange)
-                                    .lineLimit(1)
-                                    .help("纳管时仅复制进中心库并改指软链，不删除原外部目录")
-                            }
-                        }
+                        Text(discovery.discoveredPath)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
 
                     TableColumn("冲突状态") { discovery in
@@ -138,7 +129,7 @@ struct ScanIngestSheet: View {
 
     private var conflictDiffPresented: Binding<Bool> {
         Binding(
-            get: { state.activeConflictDiffDiscoveryID != nil },
+            get: { state.activeConflictDiffContext != nil },
             set: { isPresented in
                 if !isPresented {
                     state.closeConflictDiff()
@@ -149,12 +140,11 @@ struct ScanIngestSheet: View {
 
     private var subtitle: String {
         if state.isLiveMode {
-            return "确认处理策略后纳入中心库。纳管会移动目录并写回清单。"
+            return "确认处理策略后复制到中心库留底，原目录保持真实目录不变。"
         }
         return "确认处理策略后纳入中心库。这一步只改内存。"
     }
 
-    
     private func closeIfResolved() {
         guard closeWhenResolved, !state.isScanning, state.discoveries.isEmpty else { return }
         state.isPresentingScanSheet = false
@@ -212,7 +202,6 @@ struct ScanIngestSheet: View {
         )
     }
 
-    
     private func renameBinding(_ discovery: DiscoveredSkill) -> Binding<String> {
         Binding(
             get: { renameNames[discovery.id] ?? "\(discovery.folderName)-v2" },
@@ -247,8 +236,6 @@ struct ScanIngestSheet: View {
             return "内容相同"
         case .contentDiffers:
             return "内容不同"
-        case .targetOccupiedByDirectory:
-            return "目录占用"
         }
     }
 
@@ -258,7 +245,7 @@ struct ScanIngestSheet: View {
             return AnyShapeStyle(.secondary)
         case .identicalDuplicate:
             return AnyShapeStyle(.orange)
-        case .contentDiffers, .targetOccupiedByDirectory:
+        case .contentDiffers:
             return AnyShapeStyle(.red)
         }
     }
@@ -269,6 +256,7 @@ private enum ResolutionChoice: String, CaseIterable, Identifiable, Hashable {
     case mergeDeduplicate
     case renameCoexist
     case overwriteVault
+    case pushVaultToTarget
     case skip
 
     var id: String { rawValue }
@@ -278,11 +266,13 @@ private enum ResolutionChoice: String, CaseIterable, Identifiable, Hashable {
         case .adopt:
             return "纳管"
         case .mergeDeduplicate:
-            return "合并去重"
+            return "关联同步"
         case .renameCoexist:
             return "重命名共存"
         case .overwriteVault:
             return "覆盖中心库"
+        case .pushVaultToTarget:
+            return "中心库覆盖目标"
         case .skip:
             return "跳过"
         }
@@ -298,6 +288,8 @@ private enum ResolutionChoice: String, CaseIterable, Identifiable, Hashable {
             self = .renameCoexist
         case .overwriteVault:
             self = .overwriteVault
+        case .pushVaultToTarget:
+            self = .pushVaultToTarget
         case .skip:
             self = .skip
         }
@@ -313,6 +305,8 @@ private enum ResolutionChoice: String, CaseIterable, Identifiable, Hashable {
             return .renameCoexist(newName: newName)
         case .overwriteVault:
             return .overwriteVault
+        case .pushVaultToTarget:
+            return .pushVaultToTarget
         case .skip:
             return .skip
         }

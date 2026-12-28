@@ -7,8 +7,31 @@ struct MountMatrixSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("挂载")
-                .font(.headline)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("挂载")
+                    .font(.headline)
+                Spacer(minLength: 8)
+                if state.legacySymlinkConflictCount > 0 {
+                    Button {
+                        state.convertAllLegacySymlinksToRealDirectories()
+                    } label: {
+                        if state.isConvertingLegacySymlinks {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("正在转换…")
+                            }
+                        } else {
+                            Text("一键转换全部遗留软链（\(state.legacySymlinkConflictCount)）")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(state.isConvertingLegacySymlinks)
+                    .help("将所有目标中的历史遗留软链移入废纸篓，并用中心库真实目录替换")
+                }
+            }
+
             targetGroup(title: "全局工具", emptyText: "没有全局工具", targets: state.globalTargets)
             targetGroup(title: "本地项目", emptyText: "没有本地项目", targets: state.projectTargets)
         }
@@ -49,7 +72,8 @@ struct MountMatrixSection: View {
     }
 
     private func mountRow(_ target: MountTarget) -> some View {
-        HStack(alignment: .center, spacing: 12) {
+        let health = state.selectedSkill?.mountHealthByTargetID[target.id]
+        return HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(target.name)
                     .lineLimit(1)
@@ -58,14 +82,40 @@ struct MountMatrixSection: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                healthLabel(state.selectedSkill?.mountHealthByTargetID[target.id])
+                healthLabel(health)
             }
-            Spacer(minLength: 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let skillID = state.selectedSkill?.id {
+                rowActionButton(health: health, skillID: skillID, targetID: target.id)
+                    .fixedSize()
+            }
+
             Toggle("", isOn: mountBinding(for: target))
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.small)
-                .accessibilityLabel("挂载到 \(target.name)")
+                .accessibilityLabel("部署到 \(target.name)")
+        }
+    }
+
+    @ViewBuilder
+    private func rowActionButton(health: MountHealth?, skillID: String, targetID: String) -> some View {
+        if health == .drifted {
+            Button("对比差异") {
+                state.openMountedDriftDiff(skillID: skillID, targetID: targetID)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        } else if case .conflict(let reason) = health {
+            let isLegacySymlink = reason.contains("软链")
+            Button(isLegacySymlink ? "转为真实目录" : "用中心库覆盖") {
+                state.pushVaultToTarget(skillID: skillID, targetID: targetID)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(state.isConvertingLegacySymlinks)
+            .help("将原占用条目安全移入废纸篓，并用中心库真实目录替换")
         }
     }
 
@@ -86,17 +136,13 @@ struct MountMatrixSection: View {
     @ViewBuilder
     private func healthLabel(_ health: MountHealth?) -> some View {
         switch health {
-        case .healthy:
-            Label("已挂载", systemImage: "link")
+        case .synced:
+            Label("已同步", systemImage: "checkmark.circle.fill")
                 .foregroundStyle(.green)
                 .font(.caption)
-        case .copySynced:
-            Label("副本已同步", systemImage: "link")
-                .foregroundStyle(.green)
-                .font(.caption)
-        case .dangling:
-            Label("悬空链接", systemImage: "link.badge.plus")
-                .foregroundStyle(.red)
+        case .drifted:
+            Label("已漂移（与中心库不同）", systemImage: "arrow.triangle.2.circlepath.circle.fill")
+                .foregroundStyle(.orange)
                 .font(.caption)
         case .conflict(let reason):
             Label(reason, systemImage: "exclamationmark.triangle.fill")
@@ -105,7 +151,7 @@ struct MountMatrixSection: View {
                 .lineLimit(2)
                 .help(reason)
         case .unmounted, .none:
-            Label("未挂载", systemImage: "circle")
+            Label("未部署", systemImage: "circle")
                 .foregroundStyle(.secondary)
                 .font(.caption)
         }

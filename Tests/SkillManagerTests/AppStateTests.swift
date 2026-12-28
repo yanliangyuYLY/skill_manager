@@ -138,34 +138,40 @@ final class AppStateTests: XCTestCase {
         let unloaded = state.manifest.skills["pdf-form-filler"]!
         XCTAssertEqual(unloaded.mountedTargets, ["project-3f9a1c2b7d4e"])
         XCTAssertEqual(unloaded.mountHealthByTargetID["claude-global"], .unmounted)
-        XCTAssertEqual(unloaded.mountHealthByTargetID["project-3f9a1c2b7d4e"], .healthy)
+        XCTAssertEqual(unloaded.mountHealthByTargetID["project-3f9a1c2b7d4e"], .synced)
         XCTAssertEqual(state.toastMessage, "已从 Claude Code (Global) 卸载")
 
         state.toggleMount(skillID: "git-release-notes", targetID: "gemini-global")
         let mounted = state.manifest.skills["git-release-notes"]!
         XCTAssertEqual(mounted.mountedTargets, ["gemini-global"])
-        XCTAssertEqual(mounted.mountHealthByTargetID["gemini-global"], .healthy)
-        XCTAssertEqual(state.toastMessage, "已同步至 Gemini CLI (Global)")
+        XCTAssertEqual(mounted.mountHealthByTargetID["gemini-global"], .synced)
+        XCTAssertEqual(state.toastMessage, "已复制到 Gemini CLI (Global)")
         XCTAssertNil(state.pendingConflictAlert)
 
-        var dangling = state.manifest.skills["git-release-notes"]!
-        dangling.mountedTargets = []
-        dangling.mountHealthByTargetID["codex-global"] = .dangling
-        state.manifest.skills[dangling.id] = dangling
-        state.toggleMount(skillID: dangling.id, targetID: "codex-global")
-        XCTAssertEqual(state.manifest.skills[dangling.id]?.mountHealthByTargetID["codex-global"], .healthy)
-        XCTAssertNil(state.pendingConflictAlert)
+        state.toggleMount(skillID: "figma-token-sync", targetID: "claude-global")
+        XCTAssertEqual(state.pendingDriftedUnmount?.skillID, "figma-token-sync")
+        XCTAssertEqual(state.pendingDriftedUnmount?.targetID, "claude-global")
+        XCTAssertTrue(state.manifest.skills["figma-token-sync"]!.mountedTargets.contains("claude-global"))
+        state.confirmTrashAndUnmount(skillID: "figma-token-sync", targetID: "claude-global")
+        XCTAssertNil(state.pendingDriftedUnmount)
+        XCTAssertFalse(state.manifest.skills["figma-token-sync"]!.mountedTargets.contains("claude-global"))
+        XCTAssertEqual(state.manifest.skills["figma-token-sync"]?.mountHealthByTargetID["claude-global"], .unmounted)
+
+        state.pushVaultToTarget(skillID: "figma-token-sync", targetID: "claude-global")
+        XCTAssertEqual(state.manifest.skills["figma-token-sync"]?.mountHealthByTargetID["claude-global"], .synced)
+        state.pullTargetToVault(skillID: "figma-token-sync", targetID: "claude-global")
+        XCTAssertEqual(state.manifest.skills["figma-token-sync"]?.mountHealthByTargetID["claude-global"], .synced)
 
         var blocked = state.manifest.skills["git-release-notes"]!
         blocked.mountedTargets.removeAll { $0 == "claude-global" }
-        blocked.mountHealthByTargetID["claude-global"] = .conflict(reason: "目标路径已存在同名实体目录")
+        blocked.mountHealthByTargetID["claude-global"] = .conflict(reason: "目标路径已被非目录文件占用")
         state.manifest.skills[blocked.id] = blocked
         let beforeTargets = state.manifest.skills[blocked.id]!.mountedTargets
         state.pendingConflictAlert = nil
         state.toggleMount(skillID: blocked.id, targetID: "claude-global")
         XCTAssertEqual(state.manifest.skills[blocked.id]?.mountedTargets, beforeTargets)
         XCTAssertEqual(state.pendingConflictAlert?.targetID, "claude-global")
-        XCTAssertEqual(state.pendingConflictAlert?.reason, "目标路径已存在同名实体目录")
+        XCTAssertEqual(state.pendingConflictAlert?.reason, "目标路径已被非目录文件占用")
         XCTAssertEqual(state.pendingConflictAlert?.skillID, blocked.id)
 
         let clone = SkillItem(
@@ -186,19 +192,18 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(state.manifest.skills[clone.id]?.mountedTargets, ["gemini-global"])
         XCTAssertNil(state.pendingConflictAlert)
 
-        let copyTarget = MountTarget(
+        let projectTarget = MountTarget(
             id: "copy-target",
             name: "Copy Target",
             path: "~/copy",
-            type: .project,
-            mountMode: .copy
+            type: .project
         )
-        state.manifest.scanTargets.append(copyTarget)
-        state.toggleMount(skillID: clone.id, targetID: copyTarget.id)
-        XCTAssertEqual(state.manifest.skills[clone.id]?.mountHealthByTargetID[copyTarget.id], .copySynced)
+        state.manifest.scanTargets.append(projectTarget)
+        state.toggleMount(skillID: clone.id, targetID: projectTarget.id)
+        XCTAssertEqual(state.manifest.skills[clone.id]?.mountHealthByTargetID[projectTarget.id], .synced)
         XCTAssertEqual(state.toastMessage, "已复制到 Copy Target")
-        state.toggleMount(skillID: clone.id, targetID: copyTarget.id)
-        XCTAssertEqual(state.manifest.skills[clone.id]?.mountHealthByTargetID[copyTarget.id], .unmounted)
+        state.toggleMount(skillID: clone.id, targetID: projectTarget.id)
+        XCTAssertEqual(state.manifest.skills[clone.id]?.mountHealthByTargetID[projectTarget.id], .unmounted)
 
         state.removeAllMounts(skillID: "figma-token-sync")
         let figma = state.manifest.skills["figma-token-sync"]!
@@ -206,7 +211,7 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(figma.mountHealthByTargetID["claude-global"], .unmounted)
         XCTAssertEqual(figma.mountHealthByTargetID["cursor-global"], .unmounted)
         XCTAssertEqual(figma.assetStatus, .stored)
-        XCTAssertEqual(state.toastMessage, "已移除软链（内存态，M4 接入废纸篓）")
+        XCTAssertEqual(state.toastMessage, "已卸载所有目标副本（内存态）")
     }
 
     @MainActor
@@ -240,6 +245,7 @@ final class AppStateTests: XCTestCase {
         XCTAssertNil(rename.manifest.skills["sql-query-optimizer"])
         XCTAssertEqual(rename.manifest.skills["sql-v2"]?.folderName, "sql-v2")
         XCTAssertEqual(rename.manifest.skills["sql-v2"]?.nativeName, "sql-query-optimizer")
+        XCTAssertTrue(rename.manifest.skills["sql-v2"]?.mountedTargets.isEmpty == true)
         XCTAssertFalse(rename.discoveries.contains { $0.folderName == "sql-query-optimizer" })
 
         let invalid = AppState.mock()
@@ -285,7 +291,7 @@ final class AppStateTests: XCTestCase {
         XCTAssertEqual(merge.manifest.skills["pdf-form-filler"]?.mountedTargets, ["project-3f9a1c2b7d4e"])
         XCTAssertEqual(
             merge.manifest.skills["pdf-form-filler"]?.mountHealthByTargetID["project-3f9a1c2b7d4e"],
-            .healthy
+            .synced
         )
 
         let duplicate = AppState.mock()

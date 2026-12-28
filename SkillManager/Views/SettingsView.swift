@@ -5,7 +5,6 @@ import SwiftUI
 
 struct SettingsView: View {
     @Bindable var state: AppState
-    @AppStorage(AppState.defaultMountModeDefaultsKey) private var defaultMountModeRaw = MountMode.symlink.rawValue
     @State private var vaultDraft = ""
     @State private var globalName = ""
     @State private var globalPath = ""
@@ -63,16 +62,6 @@ struct SettingsView: View {
                     Spacer()
                 }
                 Text("路径只保存在本机偏好设置中。清单文件仍放在中心库内。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Section("默认挂载模式") {
-                Picker("新建目标的默认模式", selection: $defaultMountModeRaw) {
-                    Text("软链").tag(MountMode.symlink.rawValue)
-                    Text("副本").tag(MountMode.copy.rawValue)
-                }
-                Text("只影响之后新加的全局目标。已经挂上的链接不会自动改写。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -161,12 +150,6 @@ struct SettingsView: View {
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
-                            Picker("挂载模式", selection: modeBinding(target)) {
-                                Text("软链").tag(MountMode.symlink)
-                                Text("副本").tag(MountMode.copy)
-                            }
-                            .pickerStyle(.menu)
-                            .labelsHidden()
                         }
                         .padding(.vertical, 4)
                     }
@@ -194,8 +177,7 @@ struct SettingsView: View {
                     Button("添加") {
                         state.addCustomGlobalTarget(
                             name: globalName,
-                            path: globalPath,
-                            mountMode: MountMode(rawValue: defaultMountModeRaw) ?? .symlink
+                            path: globalPath
                         )
                         globalName = ""
                         globalPath = ""
@@ -299,7 +281,7 @@ struct SettingsView: View {
             }
 
             Section("安全边界") {
-                Text("MCP 服务只通过安全软链与 vault-manifest.json 工作，绝不修改任何原始 SKILL.md；一键卸载只卸载受中心库管理的挂载项，中心库真身完整保留，目标目录中未纳管的本地目录会自动跳过保护。")
+                Text("MCP 服务只通过带哈希校验的真实目录复制与 vault-manifest.json 工作，绝不创建软链、绝不修改任何原始 SKILL.md；一键卸载只移除与中心库一致的目录副本，中心库真身与目标目录中已修改或未纳管的本地目录均会自动保护。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -325,17 +307,6 @@ struct SettingsView: View {
 
     private func applyVaultPath() {
         state.updateVaultRootPath(vaultDraft)
-    }
-
-    private func modeBinding(_ target: MountTarget) -> Binding<MountMode> {
-        Binding(
-            get: {
-                state.manifest.scanTargets.first { $0.id == target.id }?.mountMode ?? target.mountMode
-            },
-            set: { mode in
-                state.updateTargetMountMode(id: target.id, mode: mode)
-            }
-        )
     }
 
     private func chooseDirectory(prompt: String, onPick: (URL) -> Void) {

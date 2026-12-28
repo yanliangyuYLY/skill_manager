@@ -1,5 +1,6 @@
 // Created by a
 
+import AppKit
 import SwiftUI
 
 struct MainSplitView: View {
@@ -19,7 +20,6 @@ struct MainSplitView: View {
                 .navigationSplitViewColumnWidth(min: 420, ideal: 560)
         }
         .navigationSplitViewStyle(.balanced)
-        
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Menu {
@@ -36,21 +36,19 @@ struct MainSplitView: View {
                 .help("排序")
             }
             ToolbarItem(placement: .primaryAction) {
+                Button(action: pickLocalSkillDirectoryToImport) {
+                    Label("导入本地 Skill", systemImage: "folder.badge.plus")
+                }
+                .disabled(!state.isLiveMode || state.isScanning || state.isAdopting)
+                .help("从本地目录导入一个新的 Skill 到中心库")
+            }
+            ToolbarItem(placement: .primaryAction) {
                 Button {
                     state.isPresentingBatchSummarySheet = true
                 } label: {
                     Label("AI 简介与分组", systemImage: "sparkles")
                 }
                 .help("复制 AI 简介与智能分组提示词")
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    state.isConfirmingHealDangling = true
-                } label: {
-                    Label("修复悬空链接", systemImage: "link.badge.plus")
-                }
-                .disabled(state.danglingSymlinks.isEmpty)
-                .help(state.danglingSymlinks.isEmpty ? "当前无悬空软链" : "清理 \(state.danglingSymlinks.count) 个失效软链")
             }
             ToolbarItem(placement: .primaryAction) {
                 Button(action: rescan) {
@@ -98,48 +96,7 @@ struct MainSplitView: View {
         .sheet(item: $state.pendingLocalProjectSetup) { setup in
             AddLocalProjectSheet(state: state, setup: setup)
         }
-        .alert(
-            "无法挂载",
-            isPresented: conflictPresented,
-            presenting: state.pendingConflictAlert
-        ) { _ in
-            Button("好", role: .cancel) {}
-        } message: { alert in
-            Text("「\(alert.targetName)」：\(alert.reason)")
-        }
-        .alert(
-            "操作失败",
-            isPresented: errorPresented,
-            presenting: state.pendingErrorMessage
-        ) { _ in
-            Button("好", role: .cancel) {}
-        } message: { message in
-            Text(message)
-        }
-        .alert(
-            "仅移除软链",
-            isPresented: removeMountsPresented,
-            presenting: state.pendingRemoveMountsSkillID
-        ) { skillID in
-            Button("移除软链", role: .destructive) {
-                state.removeAllMounts(skillID: skillID)
-            }
-            Button("取消", role: .cancel) {}
-        } message: { _ in
-            Text("只删除挂载点上的软链，中心库里的 Skill 会保留。")
-        }
-        .confirmationDialog(
-            "修复悬空软链？",
-            isPresented: $state.isConfirmingHealDangling,
-            titleVisibility: .visible
-        ) {
-            Button("清理 \(state.danglingSymlinks.count) 个失效软链", role: .destructive) {
-                state.healDanglingSymlinks()
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("只删除已经失效的软链本身，不会删除中心库里的 Skill。")
-        }
+        .modifier(MainSplitAlertsModifier(state: state))
         .overlay(alignment: .bottom) {
             Group {
                 if let message = state.toastMessage {
@@ -161,7 +118,6 @@ struct MainSplitView: View {
         }
     }
 
-    
     private var appearanceBinding: Binding<AppAppearanceMode> {
         Binding(
             get: { state.appearanceMode },
@@ -171,32 +127,10 @@ struct MainSplitView: View {
 
     private var mainConflictDiffPresented: Binding<Bool> {
         Binding(
-            get: { !state.isPresentingScanSheet && state.activeConflictDiffDiscoveryID != nil },
+            get: { !state.isPresentingScanSheet && state.activeConflictDiffContext != nil },
             set: { isPresented in
                 if !isPresented {
                     state.closeConflictDiff()
-                }
-            }
-        )
-    }
-
-    private var conflictPresented: Binding<Bool> {
-        Binding(
-            get: { state.pendingConflictAlert != nil },
-            set: { isPresented in
-                if !isPresented {
-                    state.pendingConflictAlert = nil
-                }
-            }
-        )
-    }
-
-    private var errorPresented: Binding<Bool> {
-        Binding(
-            get: { state.pendingErrorMessage != nil },
-            set: { isPresented in
-                if !isPresented {
-                    state.pendingErrorMessage = nil
                 }
             }
         )
@@ -213,15 +147,17 @@ struct MainSplitView: View {
         )
     }
 
-    private var removeMountsPresented: Binding<Bool> {
-        Binding(
-            get: { state.pendingRemoveMountsSkillID != nil },
-            set: { isPresented in
-                if !isPresented {
-                    state.pendingRemoveMountsSkillID = nil
-                }
-            }
-        )
+    private func pickLocalSkillDirectoryToImport() {
+        let panel = NSOpenPanel()
+        panel.prompt = "导入 Skill"
+        panel.message = "选择包含 SKILL.md 的本地 Skill 文件夹（将复制并校验后收入中心库）"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        if panel.runModal() == .OK, let url = panel.url {
+            state.importLocalSkillDirectory(from: url)
+        }
     }
 
     private func rescan() {
@@ -236,6 +172,14 @@ struct MainSplitView: View {
     private var contentColumn: some View {
         VStack(spacing: 0) {
             ContentBudgetBar(state: state)
+            if state.legacySymlinkConflictCount > 0 {
+                Divider()
+                LegacySymlinkMigrationBar(state: state)
+            }
+            if !state.recentlyAddedSkillIDs.isEmpty {
+                Divider()
+                RecentlyAddedSkillsBar(state: state)
+            }
             Divider()
             Group {
                 if state.selectedFilter == .unmanaged {
@@ -315,6 +259,9 @@ struct MainSplitView: View {
                         },
                         onMoveLinksToTrash: {
                             state.pendingRemoveMountsSkillID = skill.id
+                        },
+                        onDeleteSkill: {
+                            state.requestDeleteSkill(skillID: skill.id)
                         }
                     )
                     .tag(skill.id)
@@ -374,6 +321,206 @@ struct MainSplitView: View {
         case .tag(let tag):
             return tag
         }
+    }
+}
+
+private struct MainSplitAlertsModifier: ViewModifier {
+    @Bindable var state: AppState
+
+    func body(content: Content) -> some View {
+        content
+            .alert(
+                "无法挂载",
+                isPresented: conflictPresented,
+                presenting: state.pendingConflictAlert
+            ) { _ in
+                Button("好", role: .cancel) {}
+            } message: { alert in
+                Text("「\(alert.targetName)」：\(alert.reason)")
+            }
+            .alert(
+                "操作失败",
+                isPresented: errorPresented,
+                presenting: state.pendingErrorMessage
+            ) { _ in
+                Button("好", role: .cancel) {}
+            } message: { message in
+                Text(message)
+            }
+            .alert(
+                "目录内容已修改",
+                isPresented: driftedUnmountPresented,
+                presenting: state.pendingDriftedUnmount
+            ) { alert in
+                Button("对比差异") {
+                    state.pendingDriftedUnmount = nil
+                    state.openMountedDriftDiff(skillID: alert.skillID, targetID: alert.targetID)
+                }
+                Button("移入废纸篓并卸载", role: .destructive) {
+                    state.confirmTrashAndUnmount(skillID: alert.skillID, targetID: alert.targetID)
+                }
+                Button("取消", role: .cancel) {}
+            } message: { alert in
+                Text("「\(alert.targetName)」：\(alert.reason)")
+            }
+            .alert(
+                "卸载全部目标副本",
+                isPresented: removeMountsPresented,
+                presenting: state.pendingRemoveMountsSkillID
+            ) { skillID in
+                Button("卸载全部副本", role: .destructive) {
+                    state.removeAllMounts(skillID: skillID)
+                }
+                Button("取消", role: .cancel) {}
+            } message: { _ in
+                Text("只移除与中心库一致的目标目录副本，中心库里的 Skill 会完整保留；已修改的漂移副本会自动跳过保护。")
+            }
+            .alert(
+                "移入废纸篓（删除 Skill）",
+                isPresented: deleteSkillPresented,
+                presenting: state.pendingDeleteSkillPlan
+            ) { plan in
+                if plan.hasDriftedTargets {
+                    if let firstDrifted = plan.driftedTargetIDs.first {
+                        Button("对比差异") {
+                            state.pendingDeleteSkillPlan = nil
+                            state.openMountedDriftDiff(skillID: plan.skillID, targetID: firstDrifted)
+                        }
+                    }
+                    Button("连同漂移副本移入废纸篓", role: .destructive) {
+                        state.confirmDeleteSkill(skillID: plan.skillID, trashDriftedTargets: true)
+                    }
+                } else {
+                    Button("移入废纸篓", role: .destructive) {
+                        state.confirmDeleteSkill(skillID: plan.skillID, trashDriftedTargets: false)
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: { plan in
+                Text(deleteSkillAlertMessage(for: plan))
+            }
+    }
+
+    private var driftedUnmountPresented: Binding<Bool> {
+        Binding(
+            get: { state.pendingDriftedUnmount != nil },
+            set: { if !$0 { state.pendingDriftedUnmount = nil } }
+        )
+    }
+
+    private var conflictPresented: Binding<Bool> {
+        Binding(
+            get: { state.pendingConflictAlert != nil },
+            set: { if !$0 { state.pendingConflictAlert = nil } }
+        )
+    }
+
+    private var errorPresented: Binding<Bool> {
+        Binding(
+            get: { state.pendingErrorMessage != nil },
+            set: { if !$0 { state.pendingErrorMessage = nil } }
+        )
+    }
+
+    private var removeMountsPresented: Binding<Bool> {
+        Binding(
+            get: { state.pendingRemoveMountsSkillID != nil },
+            set: { if !$0 { state.pendingRemoveMountsSkillID = nil } }
+        )
+    }
+
+    private var deleteSkillPresented: Binding<Bool> {
+        Binding(
+            get: { state.pendingDeleteSkillPlan != nil },
+            set: { if !$0 { state.pendingDeleteSkillPlan = nil } }
+        )
+    }
+
+    private func deleteSkillAlertMessage(for plan: DeleteSkillPlan) -> String {
+        var lines: [String] = []
+        lines.append("「\(plan.folderName)」将被安全移入中心库废纸篓（可随时还原）。")
+        if !plan.mountedTargetIDs.isEmpty {
+            lines.append("• 将卸载 \(plan.mountedTargetIDs.count) 处目标目录副本。")
+        }
+        if !plan.driftedTargetIDs.isEmpty {
+            let names = plan.driftedTargetIDs.map { id in
+                state.manifest.scanTargets.first(where: { $0.id == id })?.name ?? id
+            }
+            lines.append("• 注意：\(names.joined(separator: "、")) 存在本地未同步修改，默认受保护；确认后将一并移入废纸篓。")
+        }
+        if !plan.affectedProfileNames.isEmpty {
+            lines.append("• 将从场景预设中移除引用：\(plan.affectedProfileNames.joined(separator: "、"))。")
+        }
+        if !plan.profilesToDeleteIfEmptyNames.isEmpty {
+            lines.append("• 以下场景预设将因变空而被自动删除：\(plan.profilesToDeleteIfEmptyNames.joined(separator: "、"))。")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+private struct RecentlyAddedSkillsBar: View {
+    @Bindable var state: AppState
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "sparkles")
+                .font(.caption)
+                .foregroundStyle(.tint)
+            Text("刚新增 \(state.recentlyAddedSkillIDs.count) 个 Skill，待补简介与场景归类")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button("补简介并归类") {
+                state.openIncrementalSummaryPrompt()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .fixedSize()
+            Button {
+                state.clearRecentlyAddedSkillIDs()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2)
+            }
+            .buttonStyle(.borderless)
+            .help("稍后再整理")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+    }
+}
+
+private struct LegacySymlinkMigrationBar: View {
+    @Bindable var state: AppState
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+            Text("发现 \(state.legacySymlinkConflictCount) 处历史遗留软链")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button {
+                state.convertAllLegacySymlinksToRealDirectories()
+            } label: {
+                if state.isConvertingLegacySymlinks {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Text("一键转为真实目录")
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(state.isConvertingLegacySymlinks)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
     }
 }
 
@@ -439,15 +586,6 @@ private struct DiscoveryDetailView: View {
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
-                    if let externalTarget = discovery.externalSymlinkTargetPath {
-                        Label("外部软链 → \(externalTarget)", systemImage: "arrow.triangle.branch")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.orange)
-                            .textSelection(.enabled)
-                        Text("纳管时将安全复制真身进中心库，仅改指此软链，不删除原外部目录。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
                     Text(discovery.nativeDescription)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -488,26 +626,26 @@ private struct DiscoveryDetailView: View {
     private func conflictText(_ conflict: ConflictKind) -> String {
         switch conflict {
         case .none:
-            return "没有冲突，可以直接纳管。"
+            return "没有冲突，可以直接复制到中心库留底。"
         case .identicalDuplicate(let existingSkillID):
             return "与中心库中的 \(existingSkillID) 内容相同。"
         case .contentDiffers(let existingSkillID):
             return "与中心库中的 \(existingSkillID) 内容不同。"
-        case .targetOccupiedByDirectory:
-            return "目标位置已被非软链实体占用。"
         }
     }
 
     private func resolutionText(_ resolution: ConflictResolution) -> String {
         switch resolution {
         case .adopt:
-            return "策略：纳管"
+            return "策略：纳管到中心库"
         case .mergeDeduplicate:
-            return "策略：合并去重"
+            return "策略：关联已同步副本"
         case .renameCoexist(let newName):
-            return "策略：重命名为 \(newName)"
+            return "策略：中心库另存为 \(newName)（原目录不动）"
         case .overwriteVault:
-            return "策略：覆盖中心库"
+            return "策略：用目标覆盖中心库"
+        case .pushVaultToTarget:
+            return "策略：用中心库覆盖目标"
         case .skip:
             return "策略：跳过"
         }

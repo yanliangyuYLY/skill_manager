@@ -6,6 +6,7 @@ import SwiftUI
 struct SummaryPromptSheet: View {
     @Bindable var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("aiPromptCustomInstruction") private var customPrompt = ""
 
     @State private var taskMode: AIPromptTaskMode
     @State private var scope: BatchSummaryScope
@@ -19,11 +20,14 @@ struct SummaryPromptSheet: View {
 
     init(
         state: AppState,
-        initialMode: AIPromptTaskMode = .summarizeAndGroup,
+        initialMode: AIPromptTaskMode? = nil,
         initialScope: BatchSummaryScope = .missingOnly
     ) {
         self.state = state
-        _taskMode = State(initialValue: initialMode)
+        let resolvedMode = initialMode
+            ?? state.preferredPromptMode
+            ?? (state.recentlyAddedSkillIDs.isEmpty ? .summarizeAndGroup : .incrementalSummarizeAndAssign)
+        _taskMode = State(initialValue: resolvedMode)
         _scope = State(initialValue: initialScope)
     }
 
@@ -33,11 +37,14 @@ struct SummaryPromptSheet: View {
             Divider()
             VStack(alignment: .leading, spacing: 12) {
                 modeSection
-                if taskMode != .groupAndCreateProfiles {
+                if taskMode == .incrementalSummarizeAndAssign {
+                    incrementalStatusSection
+                } else if taskMode != .groupAndCreateProfiles {
                     scopeSection
                 } else {
                     groupingStatusSection
                 }
+                customInstructionSection
                 promptSection
                 mcpConfigSection
             }
@@ -46,7 +53,10 @@ struct SummaryPromptSheet: View {
             Divider()
             footer
         }
-        .frame(width: 640, height: 600)
+        .frame(width: 660, height: 600)
+        .onDisappear {
+            state.preferredPromptMode = nil
+        }
     }
 
     private var header: some View {
@@ -103,6 +113,38 @@ struct SummaryPromptSheet: View {
         }
     }
 
+    private var incrementalStatusSection: some View {
+        HStack(spacing: 8) {
+            if !state.recentlyAddedSkillIDs.isEmpty {
+                Label(
+                    "已锁定本次新增 \(state.recentlyAddedSkillIDs.count) 个 Skill，补简介后仅增量归入最匹配场景（不动其他分组）。",
+                    systemImage: "sparkles"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                Button("改为全部未整理") {
+                    state.clearRecentlyAddedSkillIDs()
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+            } else if state.unorganizedSkillIDs.isEmpty {
+                Label("全部 \(allSkills.count) 个 Skill 均已有简介且已归入场景预设。", systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+                Spacer(minLength: 0)
+            } else {
+                Label(
+                    "检测到 \(state.unorganizedSkillIDs.count) 个待整理（缺简介或未分组）Skill，将仅增量补简介并归入场景。",
+                    systemImage: "tray.and.arrow.down"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
     private var groupingStatusSection: some View {
         HStack(spacing: 8) {
             if missingSummaryCount == 0 {
@@ -129,6 +171,15 @@ struct SummaryPromptSheet: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
+        }
+    }
+
+    private var customInstructionSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("附加要求（可选）")
+                .font(.subheadline.weight(.medium))
+            TextField("例如：简介尽量突出适用语言或技术栈；分组控制在 5 个以内", text: $customPrompt)
+                .textFieldStyle(.roundedBorder)
         }
     }
 
@@ -237,7 +288,9 @@ struct SummaryPromptSheet: View {
             candidates: candidates,
             scope: scope,
             vaultRootPath: state.vaultRootPath,
-            customPrompt: state.aiSettings.customPrompt
+            customPrompt: customPrompt,
+            focusSkillIDs: state.recentlyAddedSkillIDs,
+            existingProfiles: state.manifest.profiles
         )
     }
 

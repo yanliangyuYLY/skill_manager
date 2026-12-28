@@ -8,6 +8,7 @@ struct SkillListRow: View {
     var onEditSummary: () -> Void
     var onRefreshStatus: () -> Void
     var onMoveLinksToTrash: () -> Void
+    var onDeleteSkill: (() -> Void)? = nil
 
     var body: some View {
         SkillListRowContent(skill: skill)
@@ -17,7 +18,11 @@ struct SkillListRow: View {
                 Button("在 Finder 中显示", action: onRevealInFinder)
                 Button("编辑简介", action: onEditSummary)
                 Button("刷新状态", action: onRefreshStatus)
-                Button("移入废纸篓（仅移除软链）", action: onMoveLinksToTrash)
+                Button("卸载所有目标副本", action: onMoveLinksToTrash)
+                if let onDeleteSkill {
+                    Divider()
+                    Button("移入废纸篓（删除 Skill）…", role: .destructive, action: onDeleteSkill)
+                }
             }
             .accessibilityElement(children: .combine)
     }
@@ -135,10 +140,10 @@ struct DiscoveredSkillRow: View {
             Image(systemName: "equal.circle")
                 .foregroundStyle(.secondary)
                 .help("中心库已有内容相同的 Skill")
-        case .contentDiffers, .targetOccupiedByDirectory:
+        case .contentDiffers:
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.red)
-                .help("需要处理同名冲突后才能纳管")
+                .help("内容与中心库不同，需选择同步方向后处理")
         }
     }
 }

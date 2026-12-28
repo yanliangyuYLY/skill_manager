@@ -30,8 +30,15 @@ struct ConflictDiffSheet: View {
     }
 
     private var discovery: DiscoveredSkill? {
-        guard let id = state.activeConflictDiffDiscoveryID else { return nil }
+        guard case .discovery(let id) = state.activeConflictDiffContext else { return nil }
         return state.discoveries.first { $0.id == id }
+    }
+
+    private var mountedDrift: (skillID: String, targetID: String, targetName: String)? {
+        guard case .mountedDrift(let skillID, let targetID, let targetName) = state.activeConflictDiffContext else {
+            return nil
+        }
+        return (skillID, targetID, targetName)
     }
 
     private var visibleFiles: [FileDiffEntry] {
@@ -70,7 +77,13 @@ struct ConflictDiffSheet: View {
     }
 
     private var titleText: String {
-        state.activeConflictDiff?.skillFolderName ?? discovery?.folderName ?? "目录对比"
+        if let mountedDrift {
+            let name = state.activeConflictDiff?.skillFolderName
+                ?? state.manifest.skills[mountedDrift.skillID]?.folderName
+                ?? mountedDrift.skillID
+            return "\(name) · \(mountedDrift.targetName)"
+        }
+        return state.activeConflictDiff?.skillFolderName ?? discovery?.folderName ?? "目录对比"
     }
 
     private var summaryText: String {
@@ -211,33 +224,56 @@ struct ConflictDiffSheet: View {
 
     private var footer: some View {
         HStack(spacing: 12) {
-            Text("只更新纳管策略，不会立刻改磁盘。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Spacer(minLength: 8)
-            Button("覆盖中心库") {
-                apply(.overwriteVault)
+            if let mountedDrift {
+                Text("覆盖前会自动将旧目录备份进废纸篓。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                Button("用中心库覆盖目标") {
+                    state.pushVaultToTarget(skillID: mountedDrift.skillID, targetID: mountedDrift.targetID)
+                }
+                .disabled(decisionDisabled)
+                Button("用目标覆盖中心库") {
+                    state.pullTargetToVault(skillID: mountedDrift.skillID, targetID: mountedDrift.targetID)
+                }
+                .disabled(decisionDisabled)
+                Button("关闭") {
+                    state.closeConflictDiff()
+                }
+                .keyboardShortcut(.cancelAction)
+            } else {
+                Text("只更新纳管策略，不会立刻改磁盘。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                Button("中心库覆盖目标") {
+                    apply(.pushVaultToTarget)
+                }
+                .disabled(decisionDisabled)
+                Button("覆盖中心库") {
+                    apply(.overwriteVault)
+                }
+                .disabled(decisionDisabled)
+                Button("重命名共存") {
+                    let base = discovery?.folderName ?? state.activeConflictDiff?.skillFolderName ?? "skill"
+                    apply(.renameCoexist(newName: "\(base)-v2"))
+                }
+                .disabled(decisionDisabled)
+                Button("跳过") {
+                    apply(.skip)
+                }
+                .disabled(decisionDisabled)
+                Button("关闭") {
+                    state.closeConflictDiff()
+                }
+                .keyboardShortcut(.cancelAction)
             }
-            .disabled(decisionDisabled)
-            Button("重命名共存") {
-                let base = discovery?.folderName ?? state.activeConflictDiff?.skillFolderName ?? "skill"
-                apply(.renameCoexist(newName: "\(base)-v2"))
-            }
-            .disabled(decisionDisabled)
-            Button("跳过") {
-                apply(.skip)
-            }
-            .disabled(decisionDisabled)
-            Button("关闭") {
-                state.closeConflictDiff()
-            }
-            .keyboardShortcut(.cancelAction)
         }
         .padding(16)
     }
 
     private var decisionDisabled: Bool {
-        state.activeConflictDiffDiscoveryID == nil || state.isLoadingConflictDiff
+        state.activeConflictDiffContext == nil || state.isLoadingConflictDiff
     }
 
     private func apply(_ resolution: ConflictResolution) {
@@ -353,7 +389,7 @@ private func conflictContentPreview() -> AppState {
 @MainActor
 private func conflictLoadingPreview() -> AppState {
     let state = AppState.mock()
-    state.activeConflictDiffDiscoveryID = MockData.sampleDiscoveries[2].id
+    state.activeConflictDiffContext = .discovery(MockData.sampleDiscoveries[2].id)
     state.isLoadingConflictDiff = true
     return state
 }
@@ -362,7 +398,7 @@ private func conflictLoadingPreview() -> AppState {
 private func conflictBinaryPreview() -> AppState {
     let state = AppState.mock()
     let discovery = MockData.sampleDiscoveries[2]
-    state.activeConflictDiffDiscoveryID = discovery.id
+    state.activeConflictDiffContext = .discovery(discovery.id)
     state.activeConflictDiff = SkillDirectoryDiff(
         skillFolderName: discovery.folderName,
         vaultDirectoryPath: discovery.folderName,

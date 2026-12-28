@@ -112,7 +112,8 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(manifest.skills["pdf-reader"]?.mountedTargets, [])
         XCTAssertEqual(manifest.skills["pdf-reader-v2"]?.mountedTargets, ["tools"])
         XCTAssertNil(LStatEntry.at(tools.appendingPathComponent("pdf-reader")))
-        XCTAssertTrue(LStatEntry.isSymbolicLink(tools.appendingPathComponent("pdf-reader-v2")))
+        XCTAssertTrue(isDirectory(tools.appendingPathComponent("pdf-reader-v2")))
+        XCTAssertFalse(LStatEntry.isSymbolicLink(tools.appendingPathComponent("pdf-reader-v2")))
         XCTAssertTrue(isDirectory(vault.appendingPathComponent("pdf-reader")))
         XCTAssertTrue(isDirectory(vault.appendingPathComponent("pdf-reader-v2")))
     }
@@ -121,7 +122,7 @@ final class ProfileTests: XCTestCase {
         let vault = try makeDirectory("vault")
         let tools = try makeDirectory("tools")
         for name in ["alpha", "beta", "gamma", "occupied"] {
-            _ = try makeDirectory("vault/\(name)")
+            try writeSkill(at: vault.appendingPathComponent(name), name: name, body: "vault-\(name)")
         }
         let service = VaultService(vaultRootURL: vault)
         let target = toolsTarget(tools)
@@ -145,14 +146,8 @@ final class ProfileTests: XCTestCase {
             ]
         )
         try service.mount(skillID: "alpha", to: "tools", in: &manifest)
-        try FileManager.default.createDirectory(
-            at: tools.appendingPathComponent("beta", isDirectory: true),
-            withIntermediateDirectories: true
-        )
-        try FileManager.default.createDirectory(
-            at: tools.appendingPathComponent("occupied", isDirectory: true),
-            withIntermediateDirectories: true
-        )
+        try writeSkill(at: tools.appendingPathComponent("beta"), name: "beta", body: "drifted-local")
+        try writeSkill(at: tools.appendingPathComponent("occupied"), name: "occupied", body: "other-local")
 
         let outcome = try service.applyProfile(profileID: "scene", in: &manifest)
         XCTAssertEqual(outcome.plan.toUnmountSkillIDs, ["alpha", "beta"])
@@ -170,7 +165,8 @@ final class ProfileTests: XCTestCase {
         XCTAssertNil(LStatEntry.at(tools.appendingPathComponent("alpha")))
         XCTAssertTrue(isDirectory(tools.appendingPathComponent("beta")))
         XCTAssertFalse(LStatEntry.isSymbolicLink(tools.appendingPathComponent("beta")))
-        XCTAssertTrue(LStatEntry.isSymbolicLink(tools.appendingPathComponent("gamma")))
+        XCTAssertTrue(isDirectory(tools.appendingPathComponent("gamma")))
+        XCTAssertFalse(LStatEntry.isSymbolicLink(tools.appendingPathComponent("gamma")))
         XCTAssertTrue(isDirectory(tools.appendingPathComponent("occupied")))
         XCTAssertFalse(LStatEntry.isSymbolicLink(tools.appendingPathComponent("occupied")))
         for name in ["alpha", "beta", "gamma", "occupied"] {
@@ -284,10 +280,10 @@ final class ProfileTests: XCTestCase {
     func testMemoryApplyUnmountsBeforeMountAndSkipsConflicts() {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         var blocked = skill("notes", native: "Notes", tokens: 40, mounted: [], at: now)
-        blocked.mountHealthByTargetID["tools"] = .conflict(reason: "目标路径已存在同名非软链实体")
+        blocked.mountHealthByTargetID["tools"] = .conflict(reason: "目标路径已被非目录文件占用")
         let manifest = VaultManifest(
             version: VaultManifest.currentVersion,
-            scanTargets: [MountTarget(id: "tools", name: "Tools", path: "/tmp/tools", type: .global, mountMode: .symlink)],
+            scanTargets: [MountTarget(id: "tools", name: "Tools", path: "/tmp/tools", type: .global)],
             skills: [
                 "pdf-reader": skill("pdf-reader", native: "PDF Reader", tokens: 100, mounted: ["tools"], at: now),
                 "pdf-reader-v2": skill("pdf-reader-v2", native: "PDF Reader", tokens: 120, mounted: [], at: now),
@@ -312,7 +308,7 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(state.manifest.skills["pdf-reader"]?.mountHealthByTargetID["tools"], .unmounted)
         XCTAssertEqual(state.manifest.skills["extra"]?.mountedTargets, [])
         XCTAssertEqual(state.manifest.skills["pdf-reader-v2"]?.mountedTargets, ["tools"])
-        XCTAssertEqual(state.manifest.skills["pdf-reader-v2"]?.mountHealthByTargetID["tools"], .healthy)
+        XCTAssertEqual(state.manifest.skills["pdf-reader-v2"]?.mountHealthByTargetID["tools"], .synced)
         XCTAssertEqual(state.manifest.skills["notes"]?.mountedTargets ?? [], [])
         XCTAssertEqual(state.toastMessage, "部分预设项未能应用")
         XCTAssertTrue(state.pendingErrorMessage?.contains("notes") == true)
@@ -360,8 +356,9 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(state.manifest.skills["pdf-reader"]?.mountedTargets ?? [], [])
         XCTAssertEqual(state.manifest.skills["pdf-reader-v2"]?.mountedTargets, ["tools"])
         XCTAssertNil(LStatEntry.at(tools.appendingPathComponent("pdf-reader")))
-        XCTAssertTrue(LStatEntry.isSymbolicLink(tools.appendingPathComponent("pdf-reader-v2")))
-        XCTAssertEqual(state.toastMessage, "已挂载 1 个，已卸载 1 个")
+        XCTAssertTrue(isDirectory(tools.appendingPathComponent("pdf-reader-v2")))
+        XCTAssertFalse(LStatEntry.isSymbolicLink(tools.appendingPathComponent("pdf-reader-v2")))
+        XCTAssertEqual(state.toastMessage, "已部署 1 个，已卸载 1 个")
         XCTAssertTrue(isDirectory(vault.appendingPathComponent("pdf-reader")))
         XCTAssertTrue(isDirectory(vault.appendingPathComponent("pdf-reader-v2")))
     }
@@ -383,7 +380,7 @@ final class ProfileTests: XCTestCase {
         let manifest = VaultManifest(
             version: VaultManifest.currentVersion,
             scanTargets: [
-                MountTarget(id: "t1", name: "T1", path: "/tmp/t1", type: .global, mountMode: .symlink),
+                MountTarget(id: "t1", name: "T1", path: "/tmp/t1", type: .global),
             ],
             skills: ["alpha": alpha, "beta": beta, "delta": delta, "gamma": gamma],
             profiles: [
@@ -432,7 +429,7 @@ final class ProfileTests: XCTestCase {
         let heavy = AppState(
             manifest: VaultManifest(
                 version: VaultManifest.currentVersion,
-                scanTargets: [MountTarget(id: "t1", name: "T1", path: "/tmp/t1", type: .global, mountMode: .symlink)],
+                scanTargets: [MountTarget(id: "t1", name: "T1", path: "/tmp/t1", type: .global)],
                 skills: ["heavy-a": heavyA, "heavy-b": heavyB]
             ),
             discoveries: [
@@ -487,13 +484,12 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(created.targetID, "")
         XCTAssertEqual(try service.loadManifest().profiles.first?.targetID, "")
 
-        // 未指定 targetID 时报错，显式指定 targetID 时可预览并应用
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         let memoryManifest = VaultManifest(
             version: VaultManifest.currentVersion,
             scanTargets: [
-                MountTarget(id: "t1", name: "Claude", path: "/tmp/t1", type: .global, mountMode: .symlink),
-                MountTarget(id: "t2", name: "Cursor", path: "/tmp/t2", type: .global, mountMode: .symlink),
+                MountTarget(id: "t1", name: "Claude", path: "/tmp/t1", type: .global),
+                MountTarget(id: "t2", name: "Cursor", path: "/tmp/t2", type: .global),
             ],
             skills: [
                 "alpha": skill("alpha", native: "Alpha", tokens: 100, mounted: ["t1"], at: now),
@@ -522,7 +518,7 @@ final class ProfileTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         return VaultManifest(
             version: VaultManifest.currentVersion,
-            scanTargets: [MountTarget(id: "tools", name: "Tools", path: "/tmp/tools", type: .global, mountMode: .symlink)],
+            scanTargets: [MountTarget(id: "tools", name: "Tools", path: "/tmp/tools", type: .global)],
             skills: [
                 "pdf-reader": skill("pdf-reader", native: "PDF Reader", tokens: 100, mounted: ["tools"], at: now),
                 "pdf-reader-v2": skill("pdf-reader-v2", native: "PDF Reader", tokens: 1_200, mounted: [], at: now),
@@ -546,7 +542,7 @@ final class ProfileTests: XCTestCase {
     }
 
     private func toolsTarget(_ url: URL) -> MountTarget {
-        MountTarget(id: "tools", name: "Tools", path: url.path, type: .global, mountMode: .symlink)
+        MountTarget(id: "tools", name: "Tools", path: url.path, type: .global)
     }
 
     private func skill(

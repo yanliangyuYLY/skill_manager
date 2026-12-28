@@ -5,28 +5,22 @@ import Foundation
 struct ScanResult: Sendable {
     let manifest: VaultManifest
     let discoveries: [DiscoveredSkill]
-    let danglingSymlinks: [URL]
 }
 
 struct ScannerService: Sendable {
     let vaultRootURL: URL
-    let symlinkManager: SymlinkManager
+    let directoryManager: DirectoryMountManager
 
-    init(vaultRootURL: URL, symlinkManager: SymlinkManager? = nil) {
+    init(vaultRootURL: URL, directoryManager: DirectoryMountManager? = nil) {
         self.vaultRootURL = vaultRootURL
-        self.symlinkManager = symlinkManager ?? SymlinkManager(vaultRootURL: vaultRootURL)
+        self.directoryManager = directoryManager ?? DirectoryMountManager(vaultRootURL: vaultRootURL)
     }
 
     func scan(manifest: VaultManifest) throws -> ScanResult {
         var manifest = manifest
         manifest.scanTargets = try mergeProjectTargets(into: manifest.scanTargets, roots: manifest.scanRoots)
         try syncVaultSkills(into: &manifest)
-        let mountState = try inspectTargets(manifest)
-        return ScanResult(
-            manifest: mountState.manifest,
-            discoveries: mountState.discoveries,
-            danglingSymlinks: mountState.danglingSymlinks
-        )
+        return try inspectTargets(manifest)
     }
 
     private func mergeProjectTargets(into existing: [MountTarget], roots: [ScanRoot]) throws -> [MountTarget] {
@@ -59,8 +53,7 @@ struct ScannerService: Sendable {
                             id: id,
                             name: projectDir.lastPathComponent,
                             path: standardized,
-                            type: .project,
-                            mountMode: .symlink
+                            type: .project
                         )
                     )
                 }
@@ -112,7 +105,6 @@ struct ScannerService: Sendable {
         return url
     }
 
-
     private func syncVaultSkills(into manifest: inout VaultManifest) throws {
         var seenFolders = Set<String>()
         if LStatEntry.isExistingDirectoryFollowing(vaultRootURL) {
@@ -152,17 +144,22 @@ struct ScannerService: Sendable {
             }
         }
 
+        var removedSkillIDs = Set<String>()
         for key in Array(manifest.skills.keys) {
             guard let folderName = manifest.skills[key]?.folderName else {
                 manifest.skills.removeValue(forKey: key)
+                removedSkillIDs.insert(key)
                 continue
             }
             if !seenFolders.contains(folderName) {
                 manifest.skills.removeValue(forKey: key)
+                removedSkillIDs.insert(key)
             }
         }
+        if !removedSkillIDs.isEmpty {
+            _ = VaultService.pruneMissingSkillsFromProfiles(removedSkillIDs: removedSkillIDs, in: &manifest)
+        }
     }
-
 
     private func inspectTargets(_ manifest: VaultManifest) throws -> ScanResult {
         var manifest = manifest
@@ -184,7 +181,6 @@ struct ScannerService: Sendable {
         }
 
         var discoveries: [DiscoveredSkill] = []
-        var dangling: [URL] = []
         var seenDiscoveryPaths = Set<String>()
 
         for target in manifest.scanTargets {
@@ -201,17 +197,6 @@ struct ScannerService: Sendable {
                     continue
                 }
                 switch kind {
-                case .symbolicLink:
-                    try classifySymlink(
-                        child,
-                        name: name,
-                        target: target,
-                        keyByFolder: keyByFolder,
-                        manifest: &manifest,
-                        dangling: &dangling,
-                        discoveries: &discoveries,
-                        seenDiscoveryPaths: &seenDiscoveryPaths
-                    )
                 case .directory:
                     if isInsideVault(child) {
                         continue
@@ -225,12 +210,23 @@ struct ScannerService: Sendable {
                         discoveries: &discoveries,
                         seenDiscoveryPaths: &seenDiscoveryPaths
                     )
+                case .symbolicLink:
+                    if keyByFolder[name] != nil {
+                        recordMount(
+                            folderName: name,
+                            targetID: target.id,
+                            health: .conflict(reason: "目标路径存在遗留软链，非真实目录"),
+                            countsAsMounted: false,
+                            manifest: &manifest,
+                            keyByFolder: keyByFolder
+                        )
+                    }
                 case .regularFile, .other:
                     if keyByFolder[name] != nil {
                         recordMount(
                             folderName: name,
                             targetID: target.id,
-                            health: .conflict(reason: "目标路径已存在同名非软链实体"),
+                            health: .conflict(reason: "目标路径已被非目录文件占用"),
                             countsAsMounted: false,
                             manifest: &manifest,
                             keyByFolder: keyByFolder
@@ -254,67 +250,7 @@ struct ScannerService: Sendable {
             }
             return lhs.discoveredPath < rhs.discoveredPath
         }
-        dangling.sort { $0.path < $1.path }
-        return ScanResult(manifest: manifest, discoveries: discoveries, danglingSymlinks: dangling)
-    }
-
-    private func classifySymlink(
-        _ linkURL: URL,
-        name: String,
-        target: MountTarget,
-        keyByFolder: [String: String],
-        manifest: inout VaultManifest,
-        dangling: inout [URL],
-        discoveries: inout [DiscoveredSkill],
-        seenDiscoveryPaths: inout Set<String>
-    ) throws {
-        let targetExists = LStatEntry.targetExistsFollowingLink(linkURL)
-        if !targetExists {
-            dangling.append(linkURL)
-        }
-        if let folderName = vaultFolderName(linkedFrom: linkURL), keyByFolder[folderName] != nil {
-            recordMount(
-                folderName: folderName,
-                targetID: target.id,
-                health: targetExists ? .healthy : .dangling,
-                countsAsMounted: true,
-                manifest: &manifest,
-                keyByFolder: keyByFolder
-            )
-            return
-        }
-
-        if targetExists {
-            let resolvedURL = linkURL.resolvingSymlinksInPath().standardizedFileURL
-            if LStatEntry.isExistingDirectoryFollowing(resolvedURL),
-               !isInsideVault(resolvedURL),
-               hasSkillMarkdown(resolvedURL) {
-                let linkPath = PathLexicon.standardized(linkURL.path)
-                if seenDiscoveryPaths.insert(linkPath).inserted {
-                    let resolvedPath = PathLexicon.standardized(resolvedURL.path)
-                    let discovery = try makeDiscovery(
-                        at: resolvedURL,
-                        folderName: name,
-                        path: linkPath,
-                        target: target,
-                        manifest: manifest,
-                        externalSymlinkTargetPath: resolvedPath
-                    )
-                    discoveries.append(discovery)
-                }
-            }
-        }
-        
-        if keyByFolder[name] != nil {
-            recordMount(
-                folderName: name,
-                targetID: target.id,
-                health: .conflict(reason: "软链未指向中心库中的该 Skill"),
-                countsAsMounted: false,
-                manifest: &manifest,
-                keyByFolder: keyByFolder
-            )
-        }
+        return ScanResult(manifest: manifest, discoveries: discoveries)
     }
 
     private func classifyDirectory(
@@ -331,7 +267,7 @@ struct ScannerService: Sendable {
                 recordMount(
                     folderName: name,
                     targetID: target.id,
-                    health: .conflict(reason: "目标路径已存在同名非软链实体"),
+                    health: .conflict(reason: "目标路径已存在同名目录（缺少 SKILL.md）"),
                     countsAsMounted: false,
                     manifest: &manifest,
                     keyByFolder: keyByFolder
@@ -340,7 +276,7 @@ struct ScannerService: Sendable {
             return
         }
 
-        if target.mountMode == .copy, keyByFolder[name] != nil {
+        if let existingKey = keyByFolder[name], let existing = manifest.skills[existingKey] {
             let vaultURL = vaultRootURL.appendingPathComponent(name, isDirectory: true)
             if case .directory = LStatEntry.at(vaultURL) {
                 let vaultHash = try SkillHashing.directoryContentHash(at: vaultURL)
@@ -349,13 +285,41 @@ struct ScannerService: Sendable {
                     recordMount(
                         folderName: name,
                         targetID: target.id,
-                        health: .copySynced,
+                        health: .synced,
                         countsAsMounted: true,
                         manifest: &manifest,
                         keyByFolder: keyByFolder
                     )
                     return
                 }
+                recordMount(
+                    folderName: name,
+                    targetID: target.id,
+                    health: .drifted,
+                    countsAsMounted: true,
+                    manifest: &manifest,
+                    keyByFolder: keyByFolder
+                )
+                let path = PathLexicon.standardized(directory.path)
+                if seenDiscoveryPaths.insert(path).inserted {
+                    let parsed = try SkillMetadataParser.parseSkillDirectory(at: directory)
+                    discoveries.append(
+                        DiscoveredSkill(
+                            id: UUID(),
+                            folderName: name,
+                            discoveredPath: path,
+                            sourceTargetID: target.id,
+                            nativeName: parsed.nativeName,
+                            nativeDescription: parsed.nativeDescription,
+                            directoryContentHash: copyHash,
+                            estimatedTokens: parsed.estimatedTokens,
+                            conflict: .contentDiffers(existingSkillID: existing.id),
+                            resolution: .skip,
+                            isSelected: false
+                        )
+                    )
+                }
+                return
             }
         }
 
@@ -365,19 +329,6 @@ struct ScannerService: Sendable {
         }
         let discovery = try makeDiscovery(at: directory, folderName: name, path: path, target: target, manifest: manifest)
         discoveries.append(discovery)
-        if keyByFolder[name] != nil {
-            let reason = target.mountMode == .copy
-                ? "副本与中心库目录哈希不一致"
-                : "目标路径已存在同名实体目录"
-            recordMount(
-                folderName: name,
-                targetID: target.id,
-                health: .conflict(reason: reason),
-                countsAsMounted: false,
-                manifest: &manifest,
-                keyByFolder: keyByFolder
-            )
-        }
     }
 
     private func makeDiscovery(
@@ -385,8 +336,7 @@ struct ScannerService: Sendable {
         folderName: String,
         path: String,
         target: MountTarget,
-        manifest: VaultManifest,
-        externalSymlinkTargetPath: String? = nil
+        manifest: VaultManifest
     ) throws -> DiscoveredSkill {
         let parsed = try SkillMetadataParser.parseSkillDirectory(at: directory)
         let hash = try SkillHashing.directoryContentHash(at: directory)
@@ -421,8 +371,7 @@ struct ScannerService: Sendable {
             estimatedTokens: parsed.estimatedTokens,
             conflict: conflict,
             resolution: resolution,
-            isSelected: isSelected,
-            externalSymlinkTargetPath: externalSymlinkTargetPath
+            isSelected: isSelected
         )
     }
 
@@ -443,7 +392,6 @@ struct ScannerService: Sendable {
         skill.mountHealthByTargetID[targetID] = health
         manifest.skills[key] = skill
     }
-
 
     private func existingSkillKey(folderName: String, in manifest: VaultManifest) -> String? {
         if let key = manifest.skills.first(where: { $0.value.folderName == folderName })?.key {
@@ -493,29 +441,6 @@ struct ScannerService: Sendable {
         let path = PathLexicon.standardized(url.resolvingSymlinksInPath().path)
         return path == root || path.hasPrefix(root + "/")
     }
-
-    private func vaultFolderName(linkedFrom linkURL: URL) -> String? {
-        guard let raw = LStatEntry.symlinkDestination(linkURL) else {
-            return nil
-        }
-        let absolute: String
-        if raw.hasPrefix("/") {
-            absolute = raw
-        } else {
-            let base = linkURL.deletingLastPathComponent().path
-            absolute = (base as NSString).appendingPathComponent(raw)
-        }
-        let lexical = PathLexicon.standardized(absolute)
-        let rootLexical = PathLexicon.standardized(vaultRootURL.path)
-        if let name = PathLexicon.childName(lexical, under: rootLexical) {
-            return name
-        }
-        let rootResolved = PathLexicon.standardized(vaultRootURL.resolvingSymlinksInPath().path)
-        let destinationResolved = PathLexicon.standardized(
-            URL(fileURLWithPath: lexical).resolvingSymlinksInPath().path
-        )
-        return PathLexicon.childName(destinationResolved, under: rootResolved)
-    }
 }
 
 private enum PathLexicon {
@@ -538,17 +463,5 @@ private enum PathLexicon {
         }
         let joined = parts.joined(separator: "/")
         return isAbsolute ? "/" + joined : joined
-    }
-
-    static func childName(_ path: String, under root: String) -> String? {
-        let prefix = root == "/" ? "/" : root + "/"
-        guard path.hasPrefix(prefix) else {
-            return nil
-        }
-        let rest = String(path.dropFirst(prefix.count))
-        if rest.isEmpty || rest.contains("/") || rest.hasPrefix(".") {
-            return nil
-        }
-        return rest
     }
 }

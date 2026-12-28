@@ -86,15 +86,13 @@ enum MockData: Hashable, Sendable {
             id: "project-3f9a1c2b7d4e",
             name: "web-app",
             path: "~/Projects/web-app/.claude/skills",
-            type: .project,
-            mountMode: .symlink
+            type: .project
         ),
         MountTarget(
             id: "project-1ab4c9e0d273",
             name: "ios-client",
             path: "~/Projects/ios-client/.agent/skills",
-            type: .project,
-            mountMode: .symlink
+            type: .project
         ),
     ]
 
@@ -154,8 +152,8 @@ enum MockData: Hashable, Sendable {
                 ),
             ],
             mountHealthByTargetID: [
-                "claude-global": .healthy,
-                "project-3f9a1c2b7d4e": .healthy,
+                "claude-global": .synced,
+                "project-3f9a1c2b7d4e": .synced,
             ]
         ),
         SkillItem(
@@ -171,7 +169,7 @@ enum MockData: Hashable, Sendable {
             updatedAt: dateSwiftUI,
             currentSkillMarkdownHash: hashB,
             mountHealthByTargetID: [
-                "cursor-global": .healthy,
+                "cursor-global": .synced,
             ]
         ),
         SkillItem(
@@ -195,8 +193,8 @@ enum MockData: Hashable, Sendable {
             updatedAt: dateFigma,
             currentSkillMarkdownHash: hashC,
             mountHealthByTargetID: [
-                "claude-global": .dangling,
-                "cursor-global": .conflict(reason: "目标路径已存在同名实体目录"),
+                "claude-global": .drifted,
+                "cursor-global": .conflict(reason: "目标路径已被非目录实体或遗留软链占用"),
             ]
         ),
         SkillItem(
@@ -212,7 +210,7 @@ enum MockData: Hashable, Sendable {
             updatedAt: dateAPI,
             currentSkillMarkdownHash: hashD,
             mountHealthByTargetID: [
-                "codex-global": .healthy,
+                "codex-global": .synced,
             ]
         ),
     ]

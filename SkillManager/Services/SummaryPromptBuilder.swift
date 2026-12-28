@@ -3,6 +3,7 @@
 import Foundation
 
 enum AIPromptTaskMode: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case incrementalSummarizeAndAssign
     case summarizeAndGroup
     case summarizeOnly
     case groupAndCreateProfiles
@@ -11,8 +12,10 @@ enum AIPromptTaskMode: String, CaseIterable, Identifiable, Hashable, Sendable {
 
     var title: String {
         switch self {
+        case .incrementalSummarizeAndAssign:
+            return "新增增量整理"
         case .summarizeAndGroup:
-            return "补简介并分组建预设"
+            return "全量补简介并分组"
         case .summarizeOnly:
             return "仅补全简介"
         case .groupAndCreateProfiles:
@@ -21,10 +24,31 @@ enum AIPromptTaskMode: String, CaseIterable, Identifiable, Hashable, Sendable {
     }
 }
 
-
 enum SummaryPromptBuilder: Sendable {
     static let defaultInstalledExecutablePath = "/Applications/SkillManager.app/Contents/MacOS/SkillManager"
     static let maxPreviewListedSkills = 50
+    static let maxSummaryCharacters = 120
+
+    static func sanitizeSummary(_ raw: String) -> String {
+        var text = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        var safety = 0
+        while safety < 8 {
+            safety += 1
+            let strippedQuote = stripOneQuotePair(text)
+            let strippedPrefix = stripOnePrefix(
+                strippedQuote.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+            let next = strippedPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+            if next == text {
+                break
+            }
+            text = next
+        }
+        if text.count > maxSummaryCharacters {
+            text = String(text.prefix(maxSummaryCharacters))
+        }
+        return text
+    }
 
     static func mcpScopeValue(for scope: BatchSummaryScope) -> String {
         switch scope {
@@ -103,9 +127,19 @@ enum SummaryPromptBuilder: Sendable {
         candidates: [SkillItem],
         scope: BatchSummaryScope,
         vaultRootPath: String,
-        customPrompt: String = ""
+        customPrompt: String = "",
+        focusSkillIDs: [String] = [],
+        existingProfiles: [SkillProfile] = []
     ) -> String {
         switch mode {
+        case .incrementalSummarizeAndAssign:
+            return buildIncrementalSummarizeAndAssignPrompt(
+                allSkills: allSkills,
+                focusSkillIDs: focusSkillIDs,
+                existingProfiles: existingProfiles,
+                vaultRootPath: vaultRootPath,
+                customPrompt: customPrompt
+            )
         case .summarizeOnly:
             return buildSummaryOnlyPrompt(
                 candidates: candidates,
@@ -130,6 +164,75 @@ enum SummaryPromptBuilder: Sendable {
         }
     }
 
+    private static func buildIncrementalSummarizeAndAssignPrompt(
+        allSkills: [SkillItem],
+        focusSkillIDs: [String],
+        existingProfiles: [SkillProfile],
+        vaultRootPath: String,
+        customPrompt: String
+    ) -> String {
+        let extra = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let assignedSkillIDs = Set(existingProfiles.flatMap(\.skillIDs))
+        let focusSet = Set(focusSkillIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+
+        let targetSkills: [SkillItem]
+        if !focusSet.isEmpty {
+            targetSkills = allSkills.filter { focusSet.contains($0.id) }
+        } else {
+            targetSkills = allSkills.filter { skill in
+                isMissingSummary(skill) || !assignedSkillIDs.contains(skill.id)
+            }
+        }
+        let needSummarySkills = targetSkills.filter { isMissingSummary($0) }
+        let unassignedSkills = targetSkills.filter { !assignedSkillIDs.contains($0.id) }
+
+        var lines: [String] = []
+        lines.append("请使用已连接的 `\(SkillManagerMCPServer.serverName)` MCP 服务，对新增或尚未整理的 Skill 执行「补全简体中文简介 → 增量归入场景预设」，**不要改动其他 Skill 的已有分组**。")
+        lines.append("")
+        lines.append("阶段一：补全缺失的中文简介")
+        lines.append("1. 对下列待整理且尚无简介的 Skill（也可先调用 `list_skills_needing_summary(scope: \"missing_only\")` 复核），调用 `get_skill_markdown(skill_id: ...)` 只读阅读其原始说明文档。")
+        lines.append("2. 生成一句准确的简体中文简介（单行纯文本、不超过 \(maxSummaryCharacters) 字、无标题/前缀/引号/换行，说明核心能力与适用场景）。")
+        lines.append("3. 调用 `update_skill_summaries` 写回简介（保持 `overwrite_manual: false`，绝不覆盖手写简介）。")
+        lines.append("")
+        lines.append("阶段二：增量归入最匹配的场景预设")
+        lines.append("4. 调用 `list_skills_for_grouping` 查看当前所有已有场景预设（`existing_profiles`）及全部 Skill 简介。")
+        lines.append("5. 对每个本次新增/未分组的 Skill，调用 `update_skill_profiles` 增量归类：")
+        lines.append("   - 传入 `{\"skill_id\": \"...\", \"add_to_profiles\": [\"最匹配的已有场景名\"]}`；")
+        lines.append("   - 优先归入语义最贴合的已有场景；若确实没有合适场景，再传入简洁直观的新中文场景名自动创建（不绑定挂载目标）；")
+        lines.append("   - 严禁调用全量覆写去打散或修改其他 Skill 原有的分组。")
+        if !extra.isEmpty {
+            lines.append("   - 额外要求：\(extra)")
+        }
+        lines.append("6. 完成后汇总汇报：补全了哪些简介、每个 Skill 分别增量加入了哪个场景预设（含新创建的场景）。")
+        lines.append("")
+        lines.append("安全要求：")
+        lines.append("- 仅增量更新目标 Skill 的简介与场景预设，不要改动 `tags` 标签和其他 Skill 的分组；")
+        lines.append("- 禁止修改、删除或覆盖任何原始 Skill 目录及说明文件。")
+        lines.append("")
+        lines.append("当前上下文参考（中心库：\(vaultRootPath)，共 \(allSkills.count) 个 Skill，已有 \(existingProfiles.count) 个场景预设）：")
+        if targetSkills.isEmpty {
+            lines.append("- 当前所有 Skill 均已有简介且已归入场景预设（可调用 `list_skills_for_grouping` 复核）。")
+        } else {
+            let scopeTitle = focusSet.isEmpty ? "待整理（缺简介或未分组）" : "本次指定新增"
+            lines.append("- \(scopeTitle) Skill 共 \(targetSkills.count) 个（缺简介 \(needSummarySkills.count) 个、未归入场景 \(unassignedSkills.count) 个）：")
+            for skill in targetSkills.prefix(maxPreviewListedSkills) {
+                var flags: [String] = []
+                if isMissingSummary(skill) { flags.append("缺简介") }
+                if !assignedSkillIDs.contains(skill.id) { flags.append("未分组") }
+                let detail = flags.isEmpty ? "复核归类" : flags.joined(separator: "、")
+                lines.append("  - `\(skill.id)`（\(detail)）")
+            }
+            if targetSkills.count > maxPreviewListedSkills {
+                lines.append("  - …其余 \(targetSkills.count - maxPreviewListedSkills) 个请以 MCP 返回为准")
+            }
+        }
+        if !existingProfiles.isEmpty {
+            let names = existingProfiles.map(\.name).joined(separator: "、")
+            lines.append("- 已有场景预设：\(names)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
     private static func buildSummaryOnlyPrompt(
         candidates: [SkillItem],
         scope: BatchSummaryScope,
@@ -146,7 +249,7 @@ enum SummaryPromptBuilder: Sendable {
         lines.append("1. 调用 `list_skills_needing_summary`，传入 `{\"scope\": \"\(scopeArg)\"}`，获取当前待处理的 Skill 列表。")
         lines.append("2. 对列表中的每个 Skill，调用 `get_skill_markdown(skill_id: ...)` 只读阅读其原始说明文档。")
         lines.append("3. 为每个 Skill 生成一句准确的简体中文简介：")
-        lines.append("   - 单行纯文本，不超过 \(AISummaryService.maxSummaryCharacters) 个字；")
+        lines.append("   - 单行纯文本，不超过 \(maxSummaryCharacters) 个字；")
         lines.append("   - 不要标题、不要前缀（如“简介：”）、不要外层引号、不要换行；")
         lines.append("   - 说明该 Skill 的核心能力与适用场景。")
         if !extra.isEmpty {
@@ -215,7 +318,7 @@ enum SummaryPromptBuilder: Sendable {
         lines.append("阶段一：补全 Skill 中文简介（范围：\(scope.title)）")
         lines.append("1. 调用 `list_skills_needing_summary`，传入 `{\"scope\": \"\(scopeArg)\"}`，获取待补全列表；若列表为空则直接进入阶段二。")
         lines.append("2. 对待补全的每个 Skill，调用 `get_skill_markdown(skill_id: ...)` 只读阅读其原始说明文档。")
-        lines.append("3. 为每个 Skill 生成一句简体中文简介（单行纯文本、不超过 \(AISummaryService.maxSummaryCharacters) 字、无标题/前缀/引号/换行，说明核心能力与适用场景）。")
+        lines.append("3. 为每个 Skill 生成一句简体中文简介（单行纯文本、不超过 \(maxSummaryCharacters) 字、无标题/前缀/引号/换行，说明核心能力与适用场景）。")
         lines.append("4. 调用 `update_skill_summaries` 批量写回简介（保持 `overwrite_manual: false`，不覆盖手写简介）。")
         lines.append("")
         lines.append("阶段二：智能分组并生成场景预设（只分组不绑定目标）")
@@ -278,5 +381,34 @@ enum SummaryPromptBuilder: Sendable {
         }
         let ai = skill.aiSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return ai.isEmpty ? "缺失简介" : "已有 AI 简介"
+    }
+
+    private static func stripOneQuotePair(_ text: String) -> String {
+        guard let first = text.first, let last = text.last, text.count >= 2 else {
+            return text
+        }
+        let pairs: [(Character, Character)] = [
+            ("\"", "\""),
+            ("'", "'"),
+            ("「", "」"),
+            ("『", "』"),
+            ("“", "”"),
+            ("‘", "’"),
+        ]
+        for (open, close) in pairs where first == open && last == close {
+            return String(text.dropFirst().dropLast())
+        }
+        return text
+    }
+
+    private static func stripOnePrefix(_ text: String) -> String {
+        let prefixes = ["简介：", "摘要："]
+        for prefix in prefixes where text.hasPrefix(prefix) {
+            return String(text.dropFirst(prefix.count))
+        }
+        if text.lowercased().hasPrefix("summary:") {
+            return String(text.dropFirst("summary:".count))
+        }
+        return text
     }
 }

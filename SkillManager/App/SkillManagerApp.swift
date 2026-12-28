@@ -50,11 +50,6 @@ struct SkillManagerApp: App {
                 }
                 .keyboardShortcut("r", modifiers: .command)
                 .disabled(appState.isScanning)
-
-                Button("修复悬空链接") {
-                    appState.isConfirmingHealDangling = true
-                }
-                .disabled(appState.danglingSymlinks.isEmpty)
             }
             CommandGroup(after: .sidebar) {
                 Button("切换内容预览") {

@@ -294,7 +294,7 @@ final class DiffWatcherTrashTests: XCTestCase {
         let external = DiscoveredSkill(
             id: UUID(),
             folderName: "pdf-reader",
-            discoveredPath: "/tmp/link",
+            discoveredPath: "/real/pdf-reader",
             sourceTargetID: "claude-global",
             nativeName: "PDF Reader",
             nativeDescription: "其他",
@@ -302,8 +302,7 @@ final class DiffWatcherTrashTests: XCTestCase {
             estimatedTokens: 4,
             conflict: .contentDiffers(existingSkillID: "pdf-reader"),
             resolution: .skip,
-            isSelected: true,
-            externalSymlinkTargetPath: "/real/pdf-reader"
+            isSelected: true
         )
         let preview = SkillDiffService.mockDiff(for: external, existingSkill: existing)
         XCTAssertEqual(preview.incomingDirectoryPath, "/real/pdf-reader")
@@ -419,7 +418,6 @@ final class DiffWatcherTrashTests: XCTestCase {
         }
         defer { watcher.stop() }
         XCTAssertTrue(watcher.isWatching)
-        // 建目录的 FSEvents 可能晚于 SinceNow 才入队，先让它们单独落定，避免和清单写盘粘成一批。
         Thread.sleep(forTimeInterval: 1.0)
         let settled = box.snapshot().count
 
@@ -823,7 +821,7 @@ final class DiffWatcherTrashTests: XCTestCase {
         let demo = tools.appendingPathComponent("demo", isDirectory: true)
         try FileManager.default.createDirectory(at: demo, withIntermediateDirectories: true)
         try Data("---\nname: demo\ndescription: hi\n---\nbody\n".utf8).write(to: demo.appendingPathComponent("SKILL.md"))
-        let target = MountTarget(id: "tools", name: "Tools", path: tools.path, type: .global, mountMode: .symlink)
+        let target = MountTarget(id: "tools", name: "Tools", path: tools.path, type: .global)
         let (state, watcher, defaults, suite) = try makeWatchState(
             vault: vault,
             debounce: 80_000_000,
@@ -856,7 +854,7 @@ final class DiffWatcherTrashTests: XCTestCase {
         let demo = tools.appendingPathComponent("demo", isDirectory: true)
         try FileManager.default.createDirectory(at: demo, withIntermediateDirectories: true)
         try Data("---\nname: demo\ndescription: hi\n---\nqueued\n".utf8).write(to: demo.appendingPathComponent("SKILL.md"))
-        let target = MountTarget(id: "tools", name: "Tools", path: tools.path, type: .global, mountMode: .symlink)
+        let target = MountTarget(id: "tools", name: "Tools", path: tools.path, type: .global)
         let (state, watcher, defaults, suite) = try makeWatchState(
             vault: vault,
             debounce: 40_000_000,
@@ -894,7 +892,7 @@ final class DiffWatcherTrashTests: XCTestCase {
         XCTAssertEqual(state.desiredWatchedPaths(), [canonical(vault.path)])
 
         let tools = try makeDirectory("restart-tools")
-        state.addCustomGlobalTarget(name: "Tools", path: tools.path, mountMode: .symlink)
+        state.addCustomGlobalTarget(name: "Tools", path: tools.path)
         XCTAssertGreaterThan(watcher.startCount, 1)
         XCTAssertTrue(watcher.watchedPaths.contains(canonical(vault.path)))
         XCTAssertTrue(watcher.watchedPaths.contains(canonical(tools.path)))
@@ -963,7 +961,7 @@ final class DiffWatcherTrashTests: XCTestCase {
         let liveDiscovery = DiscoveredSkill(
             id: UUID(),
             folderName: "demo",
-            discoveredPath: "/tmp/not-the-real-one",
+            discoveredPath: incoming.path,
             sourceTargetID: nil,
             nativeName: "demo",
             nativeDescription: "old",
@@ -971,8 +969,7 @@ final class DiffWatcherTrashTests: XCTestCase {
             estimatedTokens: 10,
             conflict: .contentDiffers(existingSkillID: "demo"),
             resolution: .skip,
-            isSelected: false,
-            externalSymlinkTargetPath: incoming.path
+            isSelected: false
         )
         state.discoveries = [liveDiscovery]
         state.openConflictDiff(for: liveDiscovery.id)
@@ -983,9 +980,8 @@ final class DiffWatcherTrashTests: XCTestCase {
         XCTAssertTrue(diff.hasDifferences)
         XCTAssertEqual(diff.files.first { $0.relativePath == "SKILL.md" }?.status, .modified)
         XCTAssertTrue(diff.incomingDirectoryPath.contains(incoming.lastPathComponent))
-        XCTAssertFalse(diff.incomingDirectoryPath.contains("not-the-real-one"))
-        state.applyConflictDecision(.overwriteVault, for: liveDiscovery.id)
-        XCTAssertEqual(state.discoveries[0].resolution, .overwriteVault)
+        state.applyConflictDecision(.pushVaultToTarget, for: liveDiscovery.id)
+        XCTAssertEqual(state.discoveries[0].resolution, .pushVaultToTarget)
         XCTAssertTrue(state.discoveries[0].isSelected)
         XCTAssertNil(state.activeConflictDiffDiscoveryID)
         XCTAssertEqual(try String(contentsOf: vaultSkill.appendingPathComponent("SKILL.md"), encoding: .utf8), "old-body")
@@ -1108,9 +1104,7 @@ final class DiffWatcherTrashTests: XCTestCase {
         let state = AppState(
             vaultService: service,
             vaultRootPath: vault.path,
-            secretStore: InMemorySecretStore(),
             userDefaults: defaults,
-            aiSettings: AISummarySettings(),
             fileWatcher: watcher,
             watchDebounceNanoseconds: debounce,
             selfWriteSuppressionDuration: suppression

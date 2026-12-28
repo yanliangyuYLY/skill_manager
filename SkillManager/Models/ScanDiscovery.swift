@@ -6,7 +6,6 @@ enum ConflictKind: Hashable, Sendable {
     case none
     case identicalDuplicate(existingSkillID: String)
     case contentDiffers(existingSkillID: String)
-    case targetOccupiedByDirectory
 }
 
 enum ConflictResolution: Hashable, Sendable {
@@ -14,6 +13,7 @@ enum ConflictResolution: Hashable, Sendable {
     case mergeDeduplicate
     case renameCoexist(newName: String)
     case overwriteVault
+    case pushVaultToTarget
     case skip
 }
 
@@ -29,7 +29,6 @@ struct DiscoveredSkill: Identifiable, Hashable, Sendable {
     let conflict: ConflictKind
     var resolution: ConflictResolution
     var isSelected: Bool
-    let externalSymlinkTargetPath: String?
 
     init(
         id: UUID,
@@ -42,8 +41,7 @@ struct DiscoveredSkill: Identifiable, Hashable, Sendable {
         estimatedTokens: Int,
         conflict: ConflictKind,
         resolution: ConflictResolution,
-        isSelected: Bool,
-        externalSymlinkTargetPath: String? = nil
+        isSelected: Bool
     ) {
         self.id = id
         self.folderName = folderName
@@ -56,11 +54,6 @@ struct DiscoveredSkill: Identifiable, Hashable, Sendable {
         self.conflict = conflict
         self.resolution = resolution
         self.isSelected = isSelected
-        self.externalSymlinkTargetPath = externalSymlinkTargetPath
-    }
-
-    var isExternalSymlink: Bool {
-        externalSymlinkTargetPath != nil
     }
 
     var assetStatus: AssetStatus {

@@ -57,29 +57,25 @@ struct VaultManifest: Codable, Hashable, Sendable {
                 id: "claude-global",
                 name: "Claude Code (Global)",
                 path: "~/.claude/skills",
-                type: .global,
-                mountMode: .symlink
+                type: .global
             ),
             MountTarget(
                 id: "gemini-global",
                 name: "Gemini CLI (Global)",
                 path: "~/.gemini/skills",
-                type: .global,
-                mountMode: .symlink
+                type: .global
             ),
             MountTarget(
                 id: "cursor-global",
                 name: "Cursor (Global)",
                 path: "~/.cursor/skills",
-                type: .global,
-                mountMode: .symlink
+                type: .global
             ),
             MountTarget(
                 id: "codex-global",
                 name: "Codex (Global)",
                 path: "~/.codex/skills",
-                type: .global,
-                mountMode: .symlink
+                type: .global
             ),
         ]
     }

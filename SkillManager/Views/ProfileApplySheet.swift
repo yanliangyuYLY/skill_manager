@@ -129,7 +129,7 @@ struct ProfileApplySheet: View {
                         systemImage: "minus.circle.fill",
                         tint: .orange,
                         skillIDs: plan.toUnmountSkillIDs,
-                        footnote: "仅移除软链，保留中心库。"
+                        footnote: "仅移除与中心库一致的目标副本，保留中心库；已修改的漂移副本自动跳过保护。"
                     )
                     changeGroup(
                         title: "保持不变 (\(plan.unchangedSkillIDs.count))",

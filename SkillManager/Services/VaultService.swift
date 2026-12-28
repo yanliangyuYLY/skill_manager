@@ -13,7 +13,7 @@ enum ProfileServiceError: Error, Equatable, LocalizedError, Sendable {
         case .profileNotFound(let id):
             return "找不到场景预设：\(id)"
         case .targetNotFound(let id):
-            return "找不到挂载目标：\(id)"
+            return "找不到目标目录：\(id)"
         case .invalidProfileName:
             return "预设名称不能为空"
         }
@@ -22,7 +22,6 @@ enum ProfileServiceError: Error, Equatable, LocalizedError, Sendable {
 
 enum ProfileApplyMode: String, CaseIterable, Identifiable, Hashable, Sendable {
     case exact
-    
     case additive
 
     var id: String { rawValue }
@@ -60,6 +59,57 @@ struct ProfileApplyOutcome: Equatable, Sendable {
     let failures: [ProfileApplyFailure]
 
     var isFullySucceeded: Bool { failures.isEmpty }
+}
+
+struct ProfilePruneOutcome: Equatable, Sendable {
+    let updatedProfileIDs: [String]
+    let updatedProfileNames: [String]
+    let removedEmptyProfileIDs: [String]
+    let removedEmptyProfileNames: [String]
+
+    var hasChanges: Bool {
+        !updatedProfileIDs.isEmpty || !removedEmptyProfileIDs.isEmpty
+    }
+}
+
+struct ProfileMembershipOutcome: Equatable, Sendable {
+    let skillID: String
+    let addedProfileNames: [String]
+    let createdProfileNames: [String]
+    let removedProfileNames: [String]
+    let removedEmptyProfileNames: [String]
+    let unchangedProfileNames: [String]
+
+    var hasChanges: Bool {
+        !addedProfileNames.isEmpty
+            || !createdProfileNames.isEmpty
+            || !removedProfileNames.isEmpty
+            || !removedEmptyProfileNames.isEmpty
+    }
+}
+
+struct DeleteSkillPlan: Equatable, Sendable {
+    let skillID: String
+    let folderName: String
+    let mountedTargetIDs: [String]
+    let driftedTargetIDs: [String]
+    let affectedProfileIDs: [String]
+    let affectedProfileNames: [String]
+    let profilesToDeleteIfEmptyIDs: [String]
+    let profilesToDeleteIfEmptyNames: [String]
+
+    var hasDriftedTargets: Bool { !driftedTargetIDs.isEmpty }
+    var hasProfileChanges: Bool { !affectedProfileIDs.isEmpty || !profilesToDeleteIfEmptyIDs.isEmpty }
+}
+
+struct DeleteSkillOutcome: Equatable, Sendable {
+    let skillID: String
+    let folderName: String
+    let trashedVaultURL: URL
+    let unmountedTargetIDs: [String]
+    let trashedDriftedTargetIDs: [String]
+    let skippedTargetIDs: [String]
+    let profilePrune: ProfilePruneOutcome
 }
 
 enum LocalProjectDirectoryError: Error, Equatable, LocalizedError, Sendable {
@@ -107,7 +157,7 @@ struct DetectedLocalProjectTarget: Equatable, Sendable {
 
 struct VaultService: Sendable {
     let vaultRootURL: URL
-    let symlinkManager: SymlinkManager
+    let directoryManager: DirectoryMountManager
     let scannerService: ScannerService
 
     var manifestURL: URL {
@@ -116,9 +166,9 @@ struct VaultService: Sendable {
 
     init(vaultRootURL: URL) {
         self.vaultRootURL = vaultRootURL
-        let links = SymlinkManager(vaultRootURL: vaultRootURL)
-        self.symlinkManager = links
-        self.scannerService = ScannerService(vaultRootURL: vaultRootURL, symlinkManager: links)
+        let manager = DirectoryMountManager(vaultRootURL: vaultRootURL)
+        self.directoryManager = manager
+        self.scannerService = ScannerService(vaultRootURL: vaultRootURL, directoryManager: manager)
     }
 
     func ensureVaultDirectory() throws {
@@ -145,42 +195,22 @@ struct VaultService: Sendable {
         return result
     }
 
-    func adopt(
-        _ discovery: DiscoveredSkill,
-        in manifest: inout VaultManifest,
-        forceCrossVolumeCopy: Bool = false
-    ) throws {
-        if discovery.isExternalSymlink {
-            try adoptExternalSymlink(discovery, in: &manifest)
-            return
-        }
+    func adopt(_ discovery: DiscoveredSkill, in manifest: inout VaultManifest) throws {
         switch discovery.resolution {
         case .skip:
             return
         case .adopt:
             let folderName = try SkillHashing.validateFolderName(discovery.folderName)
-            try ingestNewSkill(
-                discovery,
-                folderName: folderName,
-                manifest: &manifest,
-                forceCrossVolumeCopy: forceCrossVolumeCopy
-            )
+            try ingestNewSkill(discovery, folderName: folderName, attachSourceTarget: true, manifest: &manifest)
         case .renameCoexist(let newName):
             let folderName = try SkillHashing.validateFolderName(newName)
-            try ingestNewSkill(
-                discovery,
-                folderName: folderName,
-                manifest: &manifest,
-                forceCrossVolumeCopy: forceCrossVolumeCopy
-            )
+            try ingestNewSkill(discovery, folderName: folderName, attachSourceTarget: false, manifest: &manifest)
         case .mergeDeduplicate:
             try mergeDeduplicate(discovery, manifest: &manifest)
         case .overwriteVault:
-            try overwriteVault(
-                discovery,
-                manifest: &manifest,
-                forceCrossVolumeCopy: forceCrossVolumeCopy
-            )
+            try overwriteVault(discovery, manifest: &manifest)
+        case .pushVaultToTarget:
+            try pushVaultToDiscoveryTarget(discovery, manifest: &manifest)
         }
     }
 
@@ -192,39 +222,116 @@ struct VaultService: Sendable {
             throw SkillServiceError.targetNotFound(targetID)
         }
         let existing = manifest.skills.values.filter { $0.mountedTargets.contains(targetID) }
-        try symlinkManager.mount(
+        try directoryManager.mount(
             skillFolderName: skill.folderName,
             nativeName: skill.nativeName,
             to: target,
             existingMountedSkillsOnTarget: existing
         )
-        if !skill.mountedTargets.contains(targetID) {
-            skill.mountedTargets.append(targetID)
-            skill.mountedTargets.sort()
-        }
-        skill.mountHealthByTargetID[targetID] = target.mountMode == .copy ? .copySynced : .healthy
+        attachMount(targetID: targetID, to: &skill)
         skill.updatedAt = Date()
         manifest.skills[skillID] = skill
         try saveManifest(manifest)
     }
 
-    func unmount(skillID: String, from targetID: String, in manifest: inout VaultManifest) throws {
+    func pushToTarget(skillID: String, to targetID: String, in manifest: inout VaultManifest) throws {
         guard var skill = manifest.skills[skillID] else {
             throw SkillServiceError.vaultSkillNotFound(skillID)
         }
         guard let target = manifest.scanTargets.first(where: { $0.id == targetID }) else {
             throw SkillServiceError.targetNotFound(targetID)
         }
-        try symlinkManager.unmount(skillFolderName: skill.folderName, from: target)
-        skill.mountedTargets.removeAll { $0 == targetID }
-        skill.mountHealthByTargetID[targetID] = .unmounted
+        let existing = manifest.skills.values.filter { $0.mountedTargets.contains(targetID) }
+        try directoryManager.pushVaultToTarget(
+            skillFolderName: skill.folderName,
+            nativeName: skill.nativeName,
+            to: target,
+            existingMountedSkillsOnTarget: existing
+        )
+        attachMount(targetID: targetID, to: &skill)
         skill.updatedAt = Date()
         manifest.skills[skillID] = skill
         try saveManifest(manifest)
     }
 
-    func healDanglingSymlinks(in manifest: VaultManifest) throws -> [URL] {
-        try symlinkManager.healDanglingSymlinks(in: manifest.scanTargets)
+    func convertLegacySymlinksToRealDirectories(
+        in manifest: inout VaultManifest
+    ) -> (convertedCount: Int, failures: [String]) {
+        var convertedCount = 0
+        var failures: [String] = []
+
+        let sortedSkills = manifest.skills.values.sorted { $0.folderName < $1.folderName }
+        for skill in sortedSkills {
+            for target in manifest.scanTargets {
+                let mountPoint = target.expandedURL.appendingPathComponent(skill.folderName, isDirectory: true)
+                guard LStatEntry.isSymbolicLink(mountPoint) else {
+                    continue
+                }
+                do {
+                    try pushToTarget(skillID: skill.id, to: target.id, in: &manifest)
+                    convertedCount += 1
+                } catch {
+                    failures.append("[\(skill.folderName) @ \(target.name)] \(error.localizedDescription)")
+                }
+            }
+        }
+        return (convertedCount, failures)
+    }
+
+    func pullFromTarget(skillID: String, from targetID: String, in manifest: inout VaultManifest) throws {
+        guard var skill = manifest.skills[skillID] else {
+            throw SkillServiceError.vaultSkillNotFound(skillID)
+        }
+        guard let target = manifest.scanTargets.first(where: { $0.id == targetID }) else {
+            throw SkillServiceError.targetNotFound(targetID)
+        }
+        let targetSkillURL = target.expandedURL.appendingPathComponent(skill.folderName, isDirectory: true)
+        guard case .directory = LStatEntry.at(targetSkillURL), !isInsideVault(targetSkillURL) else {
+            throw SkillServiceError.targetOccupied(path: targetSkillURL.path)
+        }
+        let destination = vaultDirectory(skill.folderName)
+        guard case .directory = LStatEntry.at(destination) else {
+            throw SkillServiceError.vaultSkillNotFound(skill.folderName)
+        }
+        _ = try SkillMetadataParser.parseSkillDirectory(at: targetSkillURL)
+
+        let backupURL = try directoryManager.moveToTrash(itemAt: destination)
+        do {
+            try directoryManager.copyDirectoryVerified(from: targetSkillURL, to: destination)
+        } catch {
+            directoryManager.rollbackItem(backupURL: backupURL, to: destination)
+            throw error
+        }
+        let parsed = try SkillMetadataParser.parseSkillDirectory(at: destination)
+        applyParsed(parsed, to: &skill)
+        attachMount(targetID: targetID, to: &skill)
+        skill.updatedAt = Date()
+        manifest.skills[skillID] = skill
+        try saveManifest(manifest)
+    }
+
+    func unmount(
+        skillID: String,
+        from targetID: String,
+        trashIfDrifted: Bool = false,
+        in manifest: inout VaultManifest
+    ) throws {
+        guard var skill = manifest.skills[skillID] else {
+            throw SkillServiceError.vaultSkillNotFound(skillID)
+        }
+        guard let target = manifest.scanTargets.first(where: { $0.id == targetID }) else {
+            throw SkillServiceError.targetNotFound(targetID)
+        }
+        try directoryManager.unmount(
+            skillFolderName: skill.folderName,
+            from: target,
+            trashIfDrifted: trashIfDrifted
+        )
+        skill.mountedTargets.removeAll { $0 == targetID }
+        skill.mountHealthByTargetID[targetID] = .unmounted
+        skill.updatedAt = Date()
+        manifest.skills[skillID] = skill
+        try saveManifest(manifest)
     }
 
     static func buildProfileApplyPlan(
@@ -370,211 +477,289 @@ struct VaultService: Sendable {
         }.sorted()
     }
 
-
-    private func adoptExternalSymlink(
-        _ discovery: DiscoveredSkill,
+    static func pruneMissingSkillsFromProfiles(
+        removedSkillIDs: Set<String>? = nil,
         in manifest: inout VaultManifest
-    ) throws {
-        switch discovery.resolution {
-        case .skip:
-            return
-        case .adopt:
-            let folderName = try SkillHashing.validateFolderName(discovery.folderName)
-            try ingestExternalSymlink(discovery, folderName: folderName, manifest: &manifest)
-        case .renameCoexist(let newName):
-            let folderName = try SkillHashing.validateFolderName(newName)
-            try ingestExternalSymlink(discovery, folderName: folderName, manifest: &manifest)
-        case .mergeDeduplicate:
-            let existing = try existingSkill(for: discovery, in: manifest)
-            let destination = vaultDirectory(existing.folderName)
-            guard case .directory = LStatEntry.at(destination) else {
-                throw SkillServiceError.vaultSkillNotFound(existing.folderName)
+    ) -> ProfilePruneOutcome {
+        var updatedProfileIDs: [String] = []
+        var updatedProfileNames: [String] = []
+        var removedEmptyProfileIDs: [String] = []
+        var removedEmptyProfileNames: [String] = []
+        var survivingProfiles: [SkillProfile] = []
+
+        for var profile in manifest.profiles {
+            let filtered = profile.skillIDs.filter { id in
+                if let removedSkillIDs {
+                    return !removedSkillIDs.contains(id)
+                }
+                return manifest.skills[id] != nil
             }
-            let linkURL = try validatedExternalSymlinkURL(of: discovery)
-            try replaceSymbolicLinkOnly(at: linkURL, pointingTo: destination)
-            guard var skill = manifest.skills[existing.id] else {
-                throw SkillServiceError.vaultSkillNotFound(existing.id)
+            if filtered == profile.skillIDs {
+                survivingProfiles.append(profile)
+                continue
             }
-            let parsed = try SkillMetadataParser.parseSkillDirectory(at: destination)
-            applyParsed(parsed, to: &skill)
-            attachMount(targetID: discovery.sourceTargetID, to: &skill)
-            skill.updatedAt = Date()
-            manifest.skills[existing.id] = skill
-            try saveManifest(manifest)
-        case .overwriteVault:
-            let existing = try existingSkill(for: discovery, in: manifest)
-            let destination = vaultDirectory(existing.folderName)
-            guard case .directory = LStatEntry.at(destination) else {
-                throw SkillServiceError.vaultSkillNotFound(existing.folderName)
+            if filtered.isEmpty {
+                removedEmptyProfileIDs.append(profile.id)
+                removedEmptyProfileNames.append(profile.name)
+            } else {
+                profile.skillIDs = filtered
+                survivingProfiles.append(profile)
+                updatedProfileIDs.append(profile.id)
+                updatedProfileNames.append(profile.name)
             }
-            let linkURL = try validatedExternalSymlinkURL(of: discovery)
-            let externalTarget = try validatedExternalTargetDirectory(of: discovery)
-            let backupURL = try symlinkManager.moveToTrash(itemAt: destination)
-            do {
-                try copyAndVerifyIntoVault(from: externalTarget, to: destination)
-                try replaceSymbolicLinkOnly(at: linkURL, pointingTo: destination)
-            } catch {
-                rollbackVaultDirectory(backupURL: backupURL, to: destination)
-                throw error
-            }
-            guard var skill = manifest.skills[existing.id] else {
-                throw SkillServiceError.vaultSkillNotFound(existing.id)
-            }
-            let parsed = try SkillMetadataParser.parseSkillDirectory(at: destination)
-            applyParsed(parsed, to: &skill)
-            attachMount(targetID: discovery.sourceTargetID, to: &skill)
-            skill.updatedAt = Date()
-            manifest.skills[existing.id] = skill
-            try saveManifest(manifest)
         }
+
+        manifest.profiles = survivingProfiles
+        return ProfilePruneOutcome(
+            updatedProfileIDs: updatedProfileIDs,
+            updatedProfileNames: updatedProfileNames,
+            removedEmptyProfileIDs: removedEmptyProfileIDs,
+            removedEmptyProfileNames: removedEmptyProfileNames
+        )
     }
 
-    private func ingestExternalSymlink(
-        _ discovery: DiscoveredSkill,
-        folderName: String,
-        manifest: inout VaultManifest
-    ) throws {
-        let linkURL = try validatedExternalSymlinkURL(of: discovery)
-        let externalTarget = try validatedExternalTargetDirectory(of: discovery)
-        let destination = vaultDirectory(folderName)
-
-        if LStatEntry.at(destination) != nil {
-            guard case .directory = LStatEntry.at(destination) else {
-                throw SkillServiceError.targetOccupiedByNonSymlink(path: destination.path)
-            }
-            let sourceHash = try SkillHashing.directoryContentHash(at: externalTarget)
-            let existingHash = try SkillHashing.directoryContentHash(at: destination)
-            guard sourceHash == existingHash else {
-                throw SkillServiceError.targetOccupiedByNonSymlink(path: destination.path)
-            }
-        } else {
-            try copyAndVerifyIntoVault(from: externalTarget, to: destination)
+    static func buildDeleteSkillPlan(
+        skillID: String,
+        in manifest: VaultManifest,
+        driftedTargetIDs: [String]? = nil
+    ) throws -> DeleteSkillPlan {
+        guard let skill = manifest.skills[skillID] else {
+            throw SkillServiceError.vaultSkillNotFound(skillID)
         }
 
-        try replaceSymbolicLinkOnly(at: linkURL, pointingTo: destination)
-        let parsed = try SkillMetadataParser.parseSkillDirectory(at: destination)
-        if var existing = manifest.skills[folderName] {
-            applyParsed(parsed, to: &existing)
-            attachMount(targetID: discovery.sourceTargetID, to: &existing)
-            existing.updatedAt = Date()
-            manifest.skills[folderName] = existing
+        let resolvedDrifted: [String]
+        if let driftedTargetIDs {
+            resolvedDrifted = Array(Set(driftedTargetIDs)).sorted()
         } else {
-            var skill = SkillItem(
-                id: folderName,
-                folderName: folderName,
-                nativeName: parsed.nativeName,
-                nativeDescription: parsed.nativeDescription,
-                estimatedTokens: parsed.estimatedTokens,
-                updatedAt: Date(),
-                currentSkillMarkdownHash: parsed.skillMarkdownHash,
-                rawSkillMarkdown: parsed.rawSkillMarkdown,
-                fileTree: parsed.fileTree
-            )
-            attachMount(targetID: discovery.sourceTargetID, to: &skill)
-            manifest.skills[folderName] = skill
+            resolvedDrifted = skill.mountHealthByTargetID
+                .compactMap { targetID, health in health == .drifted ? targetID : nil }
+                .sorted()
         }
+
+        var affectedProfileIDs: [String] = []
+        var affectedProfileNames: [String] = []
+        var profilesToDeleteIfEmptyIDs: [String] = []
+        var profilesToDeleteIfEmptyNames: [String] = []
+
+        for profile in manifest.profiles where profile.skillIDs.contains(skillID) {
+            let remaining = profile.skillIDs.filter { $0 != skillID }
+            if remaining.isEmpty {
+                profilesToDeleteIfEmptyIDs.append(profile.id)
+                profilesToDeleteIfEmptyNames.append(profile.name)
+            } else {
+                affectedProfileIDs.append(profile.id)
+                affectedProfileNames.append(profile.name)
+            }
+        }
+
+        return DeleteSkillPlan(
+            skillID: skill.id,
+            folderName: skill.folderName,
+            mountedTargetIDs: skill.mountedTargets.sorted(),
+            driftedTargetIDs: resolvedDrifted,
+            affectedProfileIDs: affectedProfileIDs,
+            affectedProfileNames: affectedProfileNames,
+            profilesToDeleteIfEmptyIDs: profilesToDeleteIfEmptyIDs,
+            profilesToDeleteIfEmptyNames: profilesToDeleteIfEmptyNames
+        )
+    }
+
+    static func applyProfileMembershipUpdate(
+        skillID: String,
+        addToProfiles: [String] = [],
+        removeFromProfiles: [String] = [],
+        in manifest: inout VaultManifest
+    ) throws -> ProfileMembershipOutcome {
+        guard manifest.skills[skillID] != nil else {
+            throw SkillServiceError.vaultSkillNotFound(skillID)
+        }
+
+        let normalizedAdds = deduplicatedTrimmed(addToProfiles)
+        let normalizedRemoves = deduplicatedTrimmed(removeFromProfiles)
+
+        var addedProfileNames: [String] = []
+        var createdProfileNames: [String] = []
+        var removedProfileNames: [String] = []
+        var removedEmptyProfileNames: [String] = []
+        var unchangedProfileNames: [String] = []
+
+        for key in normalizedAdds {
+            if let index = matchProfileIndex(key: key, in: manifest.profiles) {
+                if manifest.profiles[index].skillIDs.contains(skillID) {
+                    unchangedProfileNames.append(manifest.profiles[index].name)
+                } else {
+                    manifest.profiles[index].skillIDs.append(skillID)
+                    manifest.profiles[index].skillIDs = Array(Set(manifest.profiles[index].skillIDs)).sorted()
+                    addedProfileNames.append(manifest.profiles[index].name)
+                }
+            } else {
+                let profile = SkillProfile(
+                    id: "profile-\(UUID().uuidString.prefix(8).lowercased())",
+                    name: key,
+                    targetID: "",
+                    skillIDs: [skillID]
+                )
+                manifest.profiles.append(profile)
+                createdProfileNames.append(profile.name)
+            }
+        }
+
+        for key in normalizedRemoves {
+            guard let index = matchProfileIndex(key: key, in: manifest.profiles) else {
+                continue
+            }
+            guard manifest.profiles[index].skillIDs.contains(skillID) else {
+                continue
+            }
+            let name = manifest.profiles[index].name
+            manifest.profiles[index].skillIDs.removeAll { $0 == skillID }
+            if manifest.profiles[index].skillIDs.isEmpty {
+                manifest.profiles.remove(at: index)
+                removedEmptyProfileNames.append(name)
+            } else {
+                removedProfileNames.append(name)
+            }
+        }
+
+        return ProfileMembershipOutcome(
+            skillID: skillID,
+            addedProfileNames: addedProfileNames,
+            createdProfileNames: createdProfileNames,
+            removedProfileNames: removedProfileNames,
+            removedEmptyProfileNames: removedEmptyProfileNames,
+            unchangedProfileNames: unchangedProfileNames
+        )
+    }
+
+    func planDeleteSkill(skillID: String, in manifest: VaultManifest) throws -> DeleteSkillPlan {
+        guard let skill = manifest.skills[skillID] else {
+            throw SkillServiceError.vaultSkillNotFound(skillID)
+        }
+        var drifted: [String] = []
+        var liveMounted: [String] = []
+        for target in manifest.scanTargets {
+            switch directoryManager.inspectMountHealth(skillFolderName: skill.folderName, in: target) {
+            case .synced:
+                liveMounted.append(target.id)
+            case .drifted:
+                liveMounted.append(target.id)
+                drifted.append(target.id)
+            case .unmounted, .conflict:
+                break
+            }
+        }
+        var snapshot = manifest
+        if var updatedSkill = snapshot.skills[skillID] {
+            updatedSkill.mountedTargets = Array(Set(liveMounted)).sorted()
+            snapshot.skills[skillID] = updatedSkill
+        }
+        return try Self.buildDeleteSkillPlan(
+            skillID: skillID,
+            in: snapshot,
+            driftedTargetIDs: drifted
+        )
+    }
+
+    func deleteSkill(
+        skillID: String,
+        unmountTargets: Bool = true,
+        trashDriftedTargets: Bool = false,
+        in manifest: inout VaultManifest
+    ) throws -> DeleteSkillOutcome {
+        guard let skill = manifest.skills[skillID] else {
+            throw SkillServiceError.vaultSkillNotFound(skillID)
+        }
+        let folderName = try SkillHashing.validateFolderName(skill.folderName)
+        let vaultURL = vaultDirectory(folderName)
+        guard case .directory = LStatEntry.at(vaultURL) else {
+            throw SkillServiceError.vaultSkillNotFound(folderName)
+        }
+
+        var syncedTargets: [MountTarget] = []
+        var driftedTargets: [MountTarget] = []
+        var skippedTargetIDs: [String] = []
+
+        if unmountTargets {
+            for target in manifest.scanTargets {
+                switch directoryManager.inspectMountHealth(skillFolderName: folderName, in: target) {
+                case .synced:
+                    syncedTargets.append(target)
+                case .drifted:
+                    driftedTargets.append(target)
+                case .conflict:
+                    skippedTargetIDs.append(target.id)
+                case .unmounted:
+                    break
+                }
+            }
+
+            if !driftedTargets.isEmpty && !trashDriftedTargets {
+                let firstPath = driftedTargets[0].expandedURL
+                    .appendingPathComponent(folderName, isDirectory: true)
+                    .path
+                throw SkillServiceError.directoryDrifted(path: firstPath)
+            }
+        }
+
+        var unmountedTargetIDs: [String] = []
+        var trashedDriftedTargetIDs: [String] = []
+
+        if unmountTargets {
+            for target in syncedTargets {
+                try directoryManager.unmount(skillFolderName: folderName, from: target, trashIfDrifted: false)
+                unmountedTargetIDs.append(target.id)
+            }
+            for target in driftedTargets {
+                try directoryManager.unmount(skillFolderName: folderName, from: target, trashIfDrifted: true)
+                trashedDriftedTargetIDs.append(target.id)
+            }
+        }
+
+        let trashedVaultURL = try directoryManager.moveToTrash(itemAt: vaultURL)
+        manifest.skills.removeValue(forKey: skillID)
+        let profilePrune = Self.pruneMissingSkillsFromProfiles(removedSkillIDs: [skillID], in: &manifest)
         try saveManifest(manifest)
+
+        return DeleteSkillOutcome(
+            skillID: skillID,
+            folderName: folderName,
+            trashedVaultURL: trashedVaultURL,
+            unmountedTargetIDs: unmountedTargetIDs.sorted(),
+            trashedDriftedTargetIDs: trashedDriftedTargetIDs.sorted(),
+            skippedTargetIDs: skippedTargetIDs.sorted(),
+            profilePrune: profilePrune
+        )
     }
 
-    private func validatedExternalSymlinkURL(of discovery: DiscoveredSkill) throws -> URL {
-        let linkURL = URL(fileURLWithPath: discovery.discoveredPath, isDirectory: false)
-        guard LStatEntry.isSymbolicLink(linkURL) else {
-            throw SkillServiceError.targetOccupiedByNonSymlink(path: linkURL.path)
+    func importSkill(
+        from sourceURL: URL,
+        folderName requestedFolderName: String? = nil,
+        sourceTargetID: String? = nil,
+        in manifest: inout VaultManifest
+    ) throws -> SkillItem {
+        let standardizedSource = sourceURL.standardizedFileURL
+        guard case .directory = LStatEntry.at(standardizedSource) else {
+            throw SkillServiceError.targetOccupied(path: standardizedSource.path)
         }
-        return linkURL
-    }
+        guard !isInsideVault(standardizedSource) else {
+            throw SkillServiceError.targetOccupied(path: standardizedSource.path)
+        }
+        _ = try SkillMetadataParser.parseSkillDirectory(at: standardizedSource)
 
-    private func validatedExternalTargetDirectory(of discovery: DiscoveredSkill) throws -> URL {
-        guard let targetPath = discovery.externalSymlinkTargetPath else {
-            throw SkillServiceError.targetOccupiedByNonSymlink(path: discovery.discoveredPath)
-        }
-        let targetURL = URL(fileURLWithPath: targetPath, isDirectory: true)
-        guard LStatEntry.isExistingDirectoryFollowing(targetURL), !isInsideVault(targetURL) else {
-            throw SkillServiceError.targetOccupiedByNonSymlink(path: targetURL.path)
-        }
-        return targetURL
-    }
-
-    private func copyAndVerifyIntoVault(from source: URL, to destination: URL) throws {
-        try ensureVaultDirectory()
-        guard LStatEntry.at(destination) == nil else {
-            throw SkillServiceError.targetOccupiedByNonSymlink(path: destination.path)
-        }
-        do {
-            try FileManager.default.copyItem(at: source, to: destination)
-        } catch {
-            removePartialCopy(at: destination)
-            throw error
-        }
-        let sourceHash: String
-        let destinationHash: String
-        do {
-            sourceHash = try SkillHashing.directoryContentHash(at: source)
-            destinationHash = try SkillHashing.directoryContentHash(at: destination)
-        } catch {
-            removePartialCopy(at: destination)
-            throw error
-        }
-        guard sourceHash == destinationHash else {
-            removePartialCopy(at: destination)
-            throw SkillServiceError.crossVolumeHashMismatch(source: source, destination: destination)
-        }
-    }
-
-
-    private func replaceSymbolicLinkOnly(at linkURL: URL, pointingTo vaultDirectory: URL) throws {
-        guard LStatEntry.isSymbolicLink(linkURL) else {
-            throw SkillServiceError.unsafeUnmountTarget(path: linkURL.path, reason: "目标不是软链，拒绝替换")
-        }
-        try FileManager.default.removeItem(at: linkURL)
-        try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: vaultDirectory)
-    }
-
-    private func attachMount(targetID: String?, to skill: inout SkillItem) {
-        guard let targetID else { return }
-        if !skill.mountedTargets.contains(targetID) {
-            skill.mountedTargets.append(targetID)
-            skill.mountedTargets.sort()
-        }
-        skill.mountHealthByTargetID[targetID] = .healthy
-    }
-
-
-    private func ingestNewSkill(
-        _ discovery: DiscoveredSkill,
-        folderName: String,
-        manifest: inout VaultManifest,
-        forceCrossVolumeCopy: Bool
-    ) throws {
-        let source = try sourceDirectory(of: discovery)
+        let rawFolderName = requestedFolderName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let folderName = try SkillHashing.validateFolderName(
+            (rawFolderName?.isEmpty == false) ? rawFolderName! : standardizedSource.lastPathComponent
+        )
         let destination = vaultDirectory(folderName)
         let alreadyExists = manifest.skills[folderName] != nil
             || manifest.skills.values.contains(where: { $0.folderName == folderName })
             || LStatEntry.at(destination) != nil
-
-        if alreadyExists {
-            if case .adopt = discovery.resolution,
-               case .directory = LStatEntry.at(destination),
-               let existing = manifest.skills[folderName],
-               let sourceHash = try? SkillHashing.directoryContentHash(at: source),
-               let vaultHash = try? SkillHashing.directoryContentHash(at: destination),
-               sourceHash == vaultHash {
-                _ = try symlinkManager.moveToTrash(itemAt: source)
-                try linkOriginalLocation(source, to: destination)
-                var updated = existing
-                let parsed = try SkillMetadataParser.parseSkillDirectory(at: destination)
-                applyParsed(parsed, to: &updated)
-                attachMount(targetID: discovery.sourceTargetID, to: &updated)
-                updated.updatedAt = Date()
-                manifest.skills[folderName] = updated
-                try saveManifest(manifest)
-                return
-            }
-            throw SkillServiceError.targetOccupiedByNonSymlink(path: destination.path)
+        guard !alreadyExists else {
+            throw SkillServiceError.targetOccupied(path: destination.path)
         }
 
-        try placeInVault(from: source, to: destination, forceCrossVolumeCopy: forceCrossVolumeCopy)
-        try linkOriginalLocation(source, to: destination)
+        try ensureVaultDirectory()
+        try directoryManager.copyDirectoryVerified(from: standardizedSource, to: destination)
         let parsed = try SkillMetadataParser.parseSkillDirectory(at: destination)
         var skill = SkillItem(
             id: folderName,
@@ -587,7 +772,120 @@ struct VaultService: Sendable {
             rawSkillMarkdown: parsed.rawSkillMarkdown,
             fileTree: parsed.fileTree
         )
-        attachMount(targetID: discovery.sourceTargetID, to: &skill)
+        if let sourceTargetID,
+           let target = manifest.scanTargets.first(where: { $0.id == sourceTargetID }) {
+            let expectedPath = target.expandedURL
+                .appendingPathComponent(folderName, isDirectory: true)
+                .resolvingSymlinksInPath()
+                .standardizedFileURL.path
+            let actualSourcePath = standardizedSource
+                .resolvingSymlinksInPath()
+                .standardizedFileURL.path
+            if expectedPath == actualSourcePath {
+                attachMount(targetID: target.id, to: &skill)
+            }
+        }
+        manifest.skills[folderName] = skill
+        try saveManifest(manifest)
+        return skill
+    }
+
+    func updateProfileMemberships(
+        skillID: String,
+        addToProfiles: [String] = [],
+        removeFromProfiles: [String] = [],
+        in manifest: inout VaultManifest
+    ) throws -> ProfileMembershipOutcome {
+        let outcome = try Self.applyProfileMembershipUpdate(
+            skillID: skillID,
+            addToProfiles: addToProfiles,
+            removeFromProfiles: removeFromProfiles,
+            in: &manifest
+        )
+        if outcome.hasChanges {
+            try saveManifest(manifest)
+        }
+        return outcome
+    }
+
+    private static func matchProfileIndex(key: String, in profiles: [SkillProfile]) -> Int? {
+        if let byID = profiles.firstIndex(where: { $0.id == key }) {
+            return byID
+        }
+        return profiles.firstIndex(where: { $0.name == key })
+    }
+
+    private static func deduplicatedTrimmed(_ values: [String]) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for raw in values {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else {
+                continue
+            }
+            result.append(trimmed)
+        }
+        return result
+    }
+
+    private func attachMount(targetID: String?, to skill: inout SkillItem) {
+        guard let targetID else { return }
+        if !skill.mountedTargets.contains(targetID) {
+            skill.mountedTargets.append(targetID)
+            skill.mountedTargets.sort()
+        }
+        skill.mountHealthByTargetID[targetID] = .synced
+    }
+
+    private func ingestNewSkill(
+        _ discovery: DiscoveredSkill,
+        folderName: String,
+        attachSourceTarget: Bool,
+        manifest: inout VaultManifest
+    ) throws {
+        let source = try sourceDirectory(of: discovery)
+        let destination = vaultDirectory(folderName)
+        let alreadyExists = manifest.skills[folderName] != nil
+            || manifest.skills.values.contains(where: { $0.folderName == folderName })
+            || LStatEntry.at(destination) != nil
+
+        if alreadyExists {
+            if attachSourceTarget,
+               case .adopt = discovery.resolution,
+               case .directory = LStatEntry.at(destination),
+               let existing = manifest.skills[folderName],
+               let sourceHash = try? SkillHashing.directoryContentHash(at: source),
+               let vaultHash = try? SkillHashing.directoryContentHash(at: destination),
+               sourceHash == vaultHash {
+                var updated = existing
+                let parsed = try SkillMetadataParser.parseSkillDirectory(at: destination)
+                applyParsed(parsed, to: &updated)
+                attachMount(targetID: discovery.sourceTargetID, to: &updated)
+                updated.updatedAt = Date()
+                manifest.skills[folderName] = updated
+                try saveManifest(manifest)
+                return
+            }
+            throw SkillServiceError.targetOccupied(path: destination.path)
+        }
+
+        try ensureVaultDirectory()
+        try directoryManager.copyDirectoryVerified(from: source, to: destination)
+        let parsed = try SkillMetadataParser.parseSkillDirectory(at: destination)
+        var skill = SkillItem(
+            id: folderName,
+            folderName: folderName,
+            nativeName: parsed.nativeName,
+            nativeDescription: parsed.nativeDescription,
+            estimatedTokens: parsed.estimatedTokens,
+            updatedAt: Date(),
+            currentSkillMarkdownHash: parsed.skillMarkdownHash,
+            rawSkillMarkdown: parsed.rawSkillMarkdown,
+            fileTree: parsed.fileTree
+        )
+        if attachSourceTarget {
+            attachMount(targetID: discovery.sourceTargetID, to: &skill)
+        }
         manifest.skills[folderName] = skill
         try saveManifest(manifest)
     }
@@ -599,57 +897,69 @@ struct VaultService: Sendable {
             throw SkillServiceError.vaultSkillNotFound(existing.folderName)
         }
         let source = try sourceDirectory(of: discovery)
-        _ = try symlinkManager.moveToTrash(itemAt: source)
-        try linkOriginalLocation(source, to: destination)
+        let sourceHash = try SkillHashing.directoryContentHash(at: source)
+        let vaultHash = try SkillHashing.directoryContentHash(at: destination)
+        guard sourceHash == vaultHash else {
+            throw SkillServiceError.copyVerificationFailed(source: source, destination: destination)
+        }
         guard var skill = manifest.skills[existing.id] else {
             throw SkillServiceError.vaultSkillNotFound(existing.id)
         }
         let parsed = try SkillMetadataParser.parseSkillDirectory(at: destination)
         applyParsed(parsed, to: &skill)
-        if let targetID = discovery.sourceTargetID, !skill.mountedTargets.contains(targetID) {
-            skill.mountedTargets.append(targetID)
-            skill.mountedTargets.sort()
-        }
-        if let targetID = discovery.sourceTargetID {
-            skill.mountHealthByTargetID[targetID] = .healthy
-        }
+        attachMount(targetID: discovery.sourceTargetID, to: &skill)
         skill.updatedAt = Date()
         manifest.skills[existing.id] = skill
         try saveManifest(manifest)
     }
 
-    private func overwriteVault(
-        _ discovery: DiscoveredSkill,
-        manifest: inout VaultManifest,
-        forceCrossVolumeCopy: Bool
-    ) throws {
+    private func overwriteVault(_ discovery: DiscoveredSkill, manifest: inout VaultManifest) throws {
         let existing = try existingSkill(for: discovery, in: manifest)
         let destination = vaultDirectory(existing.folderName)
         guard case .directory = LStatEntry.at(destination) else {
             throw SkillServiceError.vaultSkillNotFound(existing.folderName)
         }
         let source = try sourceDirectory(of: discovery)
-        let backupURL = try symlinkManager.moveToTrash(itemAt: destination)
+        _ = try SkillMetadataParser.parseSkillDirectory(at: source)
+
+        let backupURL = try directoryManager.moveToTrash(itemAt: destination)
         do {
-            try placeInVault(from: source, to: destination, forceCrossVolumeCopy: forceCrossVolumeCopy)
-            try linkOriginalLocation(source, to: destination)
+            try directoryManager.copyDirectoryVerified(from: source, to: destination)
         } catch {
-            rollbackVaultDirectory(backupURL: backupURL, to: destination)
+            directoryManager.rollbackItem(backupURL: backupURL, to: destination)
             throw error
         }
         guard var skill = manifest.skills[existing.id] else {
             throw SkillServiceError.vaultSkillNotFound(existing.id)
         }
         let parsed = try SkillMetadataParser.parseSkillDirectory(at: destination)
-
         applyParsed(parsed, to: &skill)
-        if let targetID = discovery.sourceTargetID, !skill.mountedTargets.contains(targetID) {
-            skill.mountedTargets.append(targetID)
-            skill.mountedTargets.sort()
+        attachMount(targetID: discovery.sourceTargetID, to: &skill)
+        skill.updatedAt = Date()
+        manifest.skills[existing.id] = skill
+        try saveManifest(manifest)
+    }
+
+    private func pushVaultToDiscoveryTarget(_ discovery: DiscoveredSkill, manifest: inout VaultManifest) throws {
+        let existing = try existingSkill(for: discovery, in: manifest)
+        let vaultURL = vaultDirectory(existing.folderName)
+        guard case .directory = LStatEntry.at(vaultURL) else {
+            throw SkillServiceError.vaultSkillNotFound(existing.folderName)
         }
-        if let targetID = discovery.sourceTargetID {
-            skill.mountHealthByTargetID[targetID] = .healthy
+        let targetDir = try sourceDirectory(of: discovery)
+        let backupURL = try directoryManager.moveToTrash(itemAt: targetDir)
+        do {
+            try directoryManager.copyDirectoryVerified(from: vaultURL, to: targetDir)
+        } catch {
+            directoryManager.rollbackItem(backupURL: backupURL, to: targetDir)
+            throw error
         }
+        guard var skill = manifest.skills[existing.id] else {
+            throw SkillServiceError.vaultSkillNotFound(existing.id)
+        }
+        let parsed = try SkillMetadataParser.parseSkillDirectory(at: vaultURL)
+        applyParsed(parsed, to: &skill)
+        attachMount(targetID: discovery.sourceTargetID, to: &skill)
         skill.updatedAt = Date()
         manifest.skills[existing.id] = skill
         try saveManifest(manifest)
@@ -660,7 +970,7 @@ struct VaultService: Sendable {
         switch discovery.conflict {
         case .identicalDuplicate(let id), .contentDiffers(let id):
             preferredID = id
-        case .none, .targetOccupiedByDirectory:
+        case .none:
             preferredID = nil
         }
         if let preferredID, let skill = manifest.skills[preferredID] {
@@ -675,72 +985,12 @@ struct VaultService: Sendable {
     private func sourceDirectory(of discovery: DiscoveredSkill) throws -> URL {
         let source = URL(fileURLWithPath: discovery.discoveredPath, isDirectory: true)
         guard case .directory = LStatEntry.at(source) else {
-            throw SkillServiceError.targetOccupiedByNonSymlink(path: source.path)
+            throw SkillServiceError.targetOccupied(path: source.path)
         }
         if isInsideVault(source) {
-            throw SkillServiceError.targetOccupiedByNonSymlink(path: source.path)
+            throw SkillServiceError.targetOccupied(path: source.path)
         }
         return source
-    }
-
-    private func placeInVault(from source: URL, to destination: URL, forceCrossVolumeCopy: Bool) throws {
-        try ensureVaultDirectory()
-        guard LStatEntry.at(destination) == nil else {
-            throw SkillServiceError.targetOccupiedByNonSymlink(path: destination.path)
-        }
-        let copyAcrossVolumes = forceCrossVolumeCopy || !isSameVolume(source, vaultRootURL)
-        if !copyAcrossVolumes {
-            try FileManager.default.moveItem(at: source, to: destination)
-            return
-        }
-
-        do {
-            try FileManager.default.copyItem(at: source, to: destination)
-        } catch {
-            removePartialCopy(at: destination)
-            throw error
-        }
-
-        let sourceHash: String
-        let destinationHash: String
-        do {
-            sourceHash = try SkillHashing.directoryContentHash(at: source)
-            destinationHash = try SkillHashing.directoryContentHash(at: destination)
-        } catch {
-            removePartialCopy(at: destination)
-            throw error
-        }
-        guard sourceHash == destinationHash else {
-            removePartialCopy(at: destination)
-            throw SkillServiceError.crossVolumeHashMismatch(source: source, destination: destination)
-        }
-
-        do {
-            try FileManager.default.removeItem(at: source)
-        } catch {
-            if LStatEntry.at(source) != nil {
-                removePartialCopy(at: destination)
-            }
-            throw error
-        }
-    }
-
-    private func linkOriginalLocation(_ original: URL, to vaultDirectory: URL) throws {
-        try FileManager.default.createSymbolicLink(at: original, withDestinationURL: vaultDirectory)
-    }
-
-    private func removePartialCopy(at destination: URL) {
-        guard LStatEntry.at(destination) != nil else {
-            return
-        }
-        try? FileManager.default.removeItem(at: destination)
-    }
-
-    private func rollbackVaultDirectory(backupURL: URL, to destination: URL) {
-        guard LStatEntry.at(destination) == nil, LStatEntry.at(backupURL) != nil else {
-            return
-        }
-        try? FileManager.default.moveItem(at: backupURL, to: destination)
     }
 
     private func applyParsed(_ parsed: ParsedSkillMetadata, to skill: inout SkillItem) {
@@ -754,24 +1004,6 @@ struct VaultService: Sendable {
 
     private func vaultDirectory(_ folderName: String) -> URL {
         vaultRootURL.appendingPathComponent(folderName, isDirectory: true)
-    }
-
-    private func isSameVolume(_ source: URL, _ other: URL) -> Bool {
-        guard let sourceDevice = deviceID(source), let otherDevice = deviceID(other) else {
-            return false
-        }
-        return sourceDevice == otherDevice
-    }
-
-    private func deviceID(_ url: URL) -> dev_t? {
-        var info = Darwin.stat()
-        let result = withUnsafeMutablePointer(to: &info) { pointer in
-            url.withUnsafeFileSystemRepresentation { path -> Int32 in
-                guard let path else { return -1 }
-                return fstatat(AT_FDCWD, path, pointer, 0)
-            }
-        }
-        return result == 0 ? info.st_dev : nil
     }
 
     func isInsideVaultDirectory(_ url: URL) -> Bool {

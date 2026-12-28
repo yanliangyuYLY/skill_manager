@@ -11,6 +11,7 @@ struct SkillDetailView: View {
     @State private var summaryEditInitialDraft = ""
     @State private var notesDraft = ""
     @State private var tagDraft = ""
+    @State private var newProfileDraft = ""
     @State private var isEditingSummary = false
     @State private var loadedSkillID: String?
     @FocusState private var summaryFocused: Bool
@@ -27,6 +28,8 @@ struct SkillDetailView: View {
                     notesBlock(skill)
                         .padding(.horizontal, 20)
                     tagsBlock(skill)
+                        .padding(.horizontal, 20)
+                    profilesBlock(skill)
                         .padding(.horizontal, 20)
                     MountMatrixSection(state: state)
                     previewBlock(skill)
@@ -124,6 +127,14 @@ struct SkillDetailView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("在编辑器中打开")
+
+                Button(role: .destructive) {
+                    state.requestDeleteSkill(skillID: skill.id)
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .help("将此 Skill 移入废纸篓并清理场景引用")
             }
         }
     }
@@ -243,6 +254,87 @@ struct SkillDetailView: View {
         }
     }
 
+    private func profilesBlock(_ skill: SkillItem) -> some View {
+        let memberProfiles = state.profilesContaining(skillID: skill.id)
+        let memberIDs = Set(memberProfiles.map(\.id))
+        let availableProfiles = state.manifest.profiles.filter { !memberIDs.contains($0.id) }
+        let needsSummary = (skill.userSummary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            && (skill.aiSummary?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("所属场景预设")
+                    .font(.headline)
+                Spacer(minLength: 8)
+                if needsSummary || memberProfiles.isEmpty {
+                    Button {
+                        state.openIncrementalSummaryPrompt(for: [skill.id])
+                    } label: {
+                        Label("AI 补简介并归类", systemImage: "sparkles")
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .help("生成增量整理提示词，补全中文简介并归入最匹配场景")
+                }
+            }
+
+            FlowLayout(spacing: 8) {
+                ForEach(memberProfiles) { profile in
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.stack.3d.up")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text(profile.name)
+                            .font(.caption)
+                        Button {
+                            state.toggleSkillProfileMembership(skillID: skill.id, profileID: profile.id)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                        .help("从场景「\(profile.name)」移出（若变空将自动清理）")
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                }
+
+                if !availableProfiles.isEmpty {
+                    Menu {
+                        ForEach(availableProfiles) { profile in
+                            Button(profile.name) {
+                                state.toggleSkillProfileMembership(skillID: skill.id, profileID: profile.id)
+                            }
+                        }
+                    } label: {
+                        Label("加入场景", systemImage: "plus")
+                            .font(.caption)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
+
+                TextField("新建并加入场景", text: $newProfileDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 150)
+                    .onSubmit {
+                        let name = newProfileDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !name.isEmpty else { return }
+                        state.addSkill(skill.id, toProfileNamed: name)
+                        newProfileDraft = ""
+                    }
+            }
+
+            if memberProfiles.isEmpty {
+                Text("尚未归入任何场景预设；可选择已有场景、输入新场景名，或点击右上角让 AI 增量归类。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
     private func tagInputField(skillID: String) -> some View {
         TextField("添加标签", text: $tagDraft)
             .textFieldStyle(.roundedBorder)
@@ -303,7 +395,6 @@ struct SkillDetailView: View {
     @ViewBuilder
     private func markdownPreview(_ skill: SkillItem) -> some View {
         if let raw = skill.rawSkillMarkdown, !raw.isEmpty {
-            
             let chunks = markdownChunks(raw)
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(chunks.enumerated()), id: \.offset) { _, chunk in
@@ -417,7 +508,6 @@ struct SkillDetailView: View {
         }
         let trimmed = summaryDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let initialTrimmed = summaryEditInitialDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        
         if trimmed == initialTrimmed {
             isEditingSummary = false
             return

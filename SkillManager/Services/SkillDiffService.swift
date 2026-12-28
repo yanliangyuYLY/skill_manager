@@ -26,7 +26,6 @@ struct DiffLine: Identifiable, Equatable, Hashable, Sendable {
 
 struct DiffHunk: Identifiable, Equatable, Hashable, Sendable {
     let id: Int
-    
     let header: String
     let lines: [DiffLine]
 }
@@ -67,7 +66,6 @@ struct SkillDiffService: Sendable {
     static let maxDiffLines = 3_000
     static let contextRadius = 3
 
-    
     static func diffLines(
         vaultText: String,
         incomingText: String,
@@ -80,7 +78,6 @@ struct SkillDiffService: Sendable {
         }
         let vaultLines = splitLines(vaultNormalized)
         let incomingLines = splitLines(incomingNormalized)
-        
         if vaultLines.count > maxDiffLines || incomingLines.count > maxDiffLines {
             return .binaryOrTooLarge(reason: "超过 \(maxDiffLines) 行")
         }
@@ -95,7 +92,6 @@ struct SkillDiffService: Sendable {
         return .hunks(hunks)
     }
 
-    
     static func compareDirectories(vaultURL: URL, incomingURL: URL, folderName: String) throws -> SkillDirectoryDiff {
         let vaultNodes = try collectNodes(at: vaultURL)
         let incomingNodes = try collectNodes(at: incomingURL)
@@ -144,7 +140,7 @@ struct SkillDiffService: Sendable {
         return SkillDirectoryDiff(
             skillFolderName: discovery.folderName,
             vaultDirectoryPath: existingSkill.map(\.folderName) ?? "",
-            incomingDirectoryPath: discovery.externalSymlinkTargetPath ?? discovery.discoveredPath,
+            incomingDirectoryPath: discovery.discoveredPath,
             vaultEstimatedTokens: existingSkill?.estimatedTokens ?? 0,
             incomingEstimatedTokens: discovery.estimatedTokens,
             files: [entry]

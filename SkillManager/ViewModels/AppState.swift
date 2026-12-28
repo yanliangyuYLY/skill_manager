@@ -29,6 +29,19 @@ struct MountConflictAlert: Identifiable, Equatable, Sendable {
     let reason: String
 }
 
+struct DriftedUnmountAlert: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let skillID: String
+    let targetID: String
+    let targetName: String
+    let reason: String
+}
+
+enum ConflictDiffContext: Equatable, Sendable {
+    case discovery(UUID)
+    case mountedDrift(skillID: String, targetID: String, targetName: String)
+}
+
 enum AppAppearanceMode: String, CaseIterable, Identifiable, Hashable, Sendable {
     case system
     case light
@@ -152,14 +165,6 @@ enum BatchSummaryScope: String, CaseIterable, Identifiable, Hashable, Sendable {
     }
 }
 
-enum BatchSummaryItemState: Equatable, Sendable {
-    case pending
-    case running
-    case succeeded(summary: String)
-    case failed(reason: String)
-    case cancelled
-}
-
 struct PendingLocalProjectSetup: Identifiable, Equatable, Sendable {
     let id = UUID()
     let projectURL: URL
@@ -169,24 +174,10 @@ struct PendingLocalProjectSetup: Identifiable, Equatable, Sendable {
     }
 }
 
-enum AISummaryApplyStrategy: Equatable, Sendable {
-
-    case replaceManual
-    
-    case saveAsFallback
-}
-
-private struct OfflineSummaryTransport: AISummaryTransportProtocol {
-    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        throw AISummaryError.networkError("内存态不会发起网络请求")
-    }
-}
-
 @MainActor
 @Observable
 final class AppState {
     static let vaultRootDefaultsKey = "vaultRootPath"
-    static let defaultMountModeDefaultsKey = "defaultMountMode"
     static let fileWatcherEnabledDefaultsKey = "fileWatcherEnabled"
     static let dismissedGlobalTargetIDsDefaultsKey = "dismissedGlobalTargetIDs"
     static let appearanceModeDefaultsKey = "appAppearanceMode"
@@ -215,12 +206,20 @@ final class AppState {
     var previewTab: SkillPreviewTab = .markdown
     var toastMessage: String?
     var pendingConflictAlert: MountConflictAlert?
+    var pendingDriftedUnmount: DriftedUnmountAlert?
     var vaultRootPath: String
-    var danglingSymlinks: [URL] = []
     var pendingErrorMessage: String?
-    var isConfirmingHealDangling: Bool = false
     var pendingRemoveMountsSkillID: String?
-    
+    var pendingDeleteSkillPlan: DeleteSkillPlan?
+    var isDeletingSkill: Bool = false {
+        didSet {
+            if oldValue, !isDeletingSkill {
+                flushPendingWatchRescan()
+            }
+        }
+    }
+    var recentlyAddedSkillIDs: [String] = []
+    var preferredPromptMode: AIPromptTaskMode?
     var listRevision: Int = 0
     var sortOrder: SkillSortOrder = .nameAscending
     var profileEditorContext: ProfileEditorContext?
@@ -232,25 +231,19 @@ final class AppState {
             }
         }
     }
-    var aiSettings: AISummarySettings
-    var generatingSummarySkillIDs: Set<String> = []
-    var isTestingAIConnection: Bool = false
-    var aiConnectionTestMessage: String?
-    var isPresentingBatchSummarySheet: Bool = false
-    var isRunningBatchSummary: Bool = false {
+    var isConvertingLegacySymlinks: Bool = false {
         didSet {
-            if oldValue, !isRunningBatchSummary {
+            if oldValue, !isConvertingLegacySymlinks {
                 flushPendingWatchRescan()
             }
         }
     }
-    var batchSummaryStates: [String: BatchSummaryItemState] = [:]
-    var pendingOverwriteManualSkillID: String?
+    var isPresentingBatchSummarySheet: Bool = false
     var isFileWatcherEnabled: Bool
     var appearanceMode: AppAppearanceMode
     var isFileWatcherActive: Bool = false
     var watchedDirectoryCount: Int = 0
-    var activeConflictDiffDiscoveryID: UUID?
+    var activeConflictDiffContext: ConflictDiffContext?
     var activeConflictDiff: SkillDirectoryDiff?
     var activeConflictDiffError: String?
     var isLoadingConflictDiff: Bool = false
@@ -259,11 +252,17 @@ final class AppState {
     var isLoadingTrash: Bool = false
     var pendingLocalProjectSetup: PendingLocalProjectSetup?
 
+    var activeConflictDiffDiscoveryID: UUID? {
+        if case .discovery(let id) = activeConflictDiffContext {
+            return id
+        }
+        return nil
+    }
+
     private(set) var vaultService: VaultService?
     private let fileWatcher: any FileWatcherProtocol
     private let watchDebounceNanoseconds: UInt64
     private let selfWriteSuppressionDuration: TimeInterval
-
     private var watcherSuppressedUntil = Date.distantPast
     private var watchDebounceTask: Task<Void, Never>?
     private var hasPendingWatchRescan = false
@@ -272,17 +271,12 @@ final class AppState {
     private var watcherSessionStarted = false
     private var isFlushingWatchRescan = false
     private var conflictDiffGeneration = 0
-
     private var vaultSessionGeneration = 0
-    private let secretStore: any SecretStoreProtocol
-    private let aiSummaryService: AISummaryService
     private let userDefaults: UserDefaults
     private var toastGeneration = 0
     private var toastTask: Task<Void, Never>?
     private var scanTask: Task<Void, Never>?
     private var scanGeneration = 0
-    private var batchSummaryTask: Task<Void, Never>?
-    private var batchSummaryGeneration = 0
 
     var isLiveMode: Bool { vaultService != nil }
 
@@ -292,10 +286,7 @@ final class AppState {
         selectedSkillID: String? = nil,
         vaultService: VaultService? = nil,
         vaultRootPath: String = "~/.skill-vault",
-        secretStore: any SecretStoreProtocol = InMemorySecretStore(),
-        aiSummaryService: AISummaryService = AISummaryService(),
         userDefaults: UserDefaults = .standard,
-        aiSettings: AISummarySettings? = nil,
         fileWatcher: (any FileWatcherProtocol)? = nil,
         watchDebounceNanoseconds: UInt64 = 800_000_000,
         selfWriteSuppressionDuration: TimeInterval = 1.5
@@ -305,10 +296,7 @@ final class AppState {
         self.selectedSkillID = selectedSkillID
         self.vaultService = vaultService
         self.vaultRootPath = vaultRootPath
-        self.secretStore = secretStore
-        self.aiSummaryService = aiSummaryService
         self.userDefaults = userDefaults
-        self.aiSettings = aiSettings ?? AISummarySettings.load(from: userDefaults)
         self.fileWatcher = fileWatcher ?? NoOpFileWatcher()
         self.watchDebounceNanoseconds = watchDebounceNanoseconds
         self.selfWriteSuppressionDuration = selfWriteSuppressionDuration
@@ -328,10 +316,7 @@ final class AppState {
     convenience init(
         vaultService: VaultService,
         vaultRootPath: String? = nil,
-        secretStore: any SecretStoreProtocol = InMemorySecretStore(),
-        aiSummaryService: AISummaryService = AISummaryService(),
         userDefaults: UserDefaults = .standard,
-        aiSettings: AISummarySettings? = nil,
         fileWatcher: (any FileWatcherProtocol)? = nil,
         watchDebounceNanoseconds: UInt64 = 800_000_000,
         selfWriteSuppressionDuration: TimeInterval = 1.5
@@ -352,10 +337,7 @@ final class AppState {
             discoveries: [],
             vaultService: vaultService,
             vaultRootPath: displayPath,
-            secretStore: secretStore,
-            aiSummaryService: aiSummaryService,
             userDefaults: userDefaults,
-            aiSettings: aiSettings,
             fileWatcher: fileWatcher,
             watchDebounceNanoseconds: watchDebounceNanoseconds,
             selfWriteSuppressionDuration: selfWriteSuppressionDuration
@@ -367,9 +349,6 @@ final class AppState {
         let state = AppState(
             manifest: MockData.sampleManifest,
             discoveries: MockData.sampleDiscoveries,
-            secretStore: InMemorySecretStore(),
-            aiSummaryService: AISummaryService(transport: OfflineSummaryTransport()),
-            aiSettings: AISummarySettings(),
             fileWatcher: NoOpFileWatcher()
         )
         state.isFileWatcherEnabled = true
@@ -382,9 +361,6 @@ final class AppState {
         let state = AppState(
             manifest: VaultManifest.defaultEmpty(),
             discoveries: [],
-            secretStore: InMemorySecretStore(),
-            aiSummaryService: AISummaryService(transport: OfflineSummaryTransport()),
-            aiSettings: AISummarySettings(),
             fileWatcher: NoOpFileWatcher()
         )
         state.isFileWatcherEnabled = true
@@ -392,7 +368,6 @@ final class AppState {
         return state
     }
 
-    
     func setAppearanceMode(_ mode: AppAppearanceMode) {
         appearanceMode = mode
         if isLiveMode {
@@ -401,7 +376,6 @@ final class AppState {
         }
     }
 
-    
     func applyAppearanceToApplication() {
         guard isLiveMode, let application = NSApp else { return }
         let targetAppearance = appearanceMode.nsAppearance
@@ -414,7 +388,6 @@ final class AppState {
         }
     }
 
-    
     static func live(userDefaults: UserDefaults = .standard) -> AppState {
         let stored = userDefaults.string(forKey: vaultRootDefaultsKey)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -424,10 +397,7 @@ final class AppState {
         return AppState(
             vaultService: VaultService(vaultRootURL: url),
             vaultRootPath: path,
-            secretStore: KeychainSecretStore(),
-            aiSummaryService: AISummaryService(),
             userDefaults: userDefaults,
-            aiSettings: AISummarySettings.load(from: userDefaults),
             fileWatcher: FSEventsFileWatcher()
         )
     }
@@ -535,6 +505,18 @@ final class AppState {
     var activeCount: Int { manifest.skills.values.filter { $0.assetStatus == .active }.count }
     var storedCount: Int { manifest.skills.values.filter { $0.assetStatus == .stored }.count }
     var unmanagedCount: Int { discoveries.count }
+
+    var legacySymlinkConflictCount: Int {
+        var count = 0
+        for skill in manifest.skills.values {
+            for health in skill.mountHealthByTargetID.values {
+                if case .conflict(let reason) = health, reason.contains("软链") {
+                    count += 1
+                }
+            }
+        }
+        return count
+    }
 
     var selectedTarget: MountTarget? {
         guard case .target(let id) = selectedFilter else { return nil }
@@ -667,6 +649,16 @@ final class AppState {
 
         guard var skill = manifest.skills[skillID] else { return }
         if alreadyMounted {
+            if skill.mountHealthByTargetID[targetID] == .drifted {
+                pendingDriftedUnmount = DriftedUnmountAlert(
+                    id: UUID(),
+                    skillID: skillID,
+                    targetID: targetID,
+                    targetName: targetName,
+                    reason: "该目标目录内容已与中心库不一致，直接卸载可能丢失本地修改。"
+                )
+                return
+            }
             skill.mountedTargets.removeAll { $0 == targetID }
             skill.mountHealthByTargetID[targetID] = .unmounted
             skill.updatedAt = Date()
@@ -676,11 +668,353 @@ final class AppState {
         }
 
         skill.mountedTargets.append(targetID)
-        let mode = manifest.scanTargets.first { $0.id == targetID }?.mountMode ?? .symlink
-        skill.mountHealthByTargetID[targetID] = mode == .copy ? .copySynced : .healthy
+        skill.mountedTargets.sort()
+        skill.mountHealthByTargetID[targetID] = .synced
         skill.updatedAt = Date()
         manifest.skills[skillID] = skill
-        showToast(mode == .copy ? "已复制到 \(targetName)" : "已同步至 \(targetName)")
+        showToast("已复制到 \(targetName)")
+    }
+
+    func confirmTrashAndUnmount(skillID: String, targetID: String) {
+        pendingDriftedUnmount = nil
+        let targetName = manifest.scanTargets.first { $0.id == targetID }?.name ?? targetID
+        if let vaultService {
+            suppressWatcherEvents()
+            do {
+                try vaultService.unmount(skillID: skillID, from: targetID, trashIfDrifted: true, in: &manifest)
+                refreshTrashItems()
+                showToast("已将 \(targetName) 副本移入废纸篓并卸载")
+                scanFromDisk(presentSheetIfDiscoveriesFound: false)
+            } catch {
+                pendingErrorMessage = error.localizedDescription
+            }
+            return
+        }
+
+        guard var skill = manifest.skills[skillID] else { return }
+        skill.mountedTargets.removeAll { $0 == targetID }
+        skill.mountHealthByTargetID[targetID] = .unmounted
+        skill.updatedAt = Date()
+        manifest.skills[skillID] = skill
+        showToast("已从 \(targetName) 卸载（内存态）")
+    }
+
+    func pushVaultToTarget(skillID: String, targetID: String) {
+        let targetName = manifest.scanTargets.first { $0.id == targetID }?.name ?? targetID
+        if let vaultService {
+            suppressWatcherEvents()
+            do {
+                try vaultService.pushToTarget(skillID: skillID, to: targetID, in: &manifest)
+                closeConflictDiff()
+                refreshTrashItems()
+                showToast("已用中心库覆盖 \(targetName)（旧副本已移入废纸篓）")
+                scanFromDisk(presentSheetIfDiscoveriesFound: false)
+            } catch let error as SkillServiceError {
+                if !presentConflict(error, skillID: skillID, targetID: targetID, targetName: targetName) {
+                    pendingErrorMessage = error.localizedDescription
+                }
+            } catch {
+                pendingErrorMessage = error.localizedDescription
+            }
+            return
+        }
+
+        guard var skill = manifest.skills[skillID] else { return }
+        if !skill.mountedTargets.contains(targetID) {
+            skill.mountedTargets.append(targetID)
+            skill.mountedTargets.sort()
+        }
+        skill.mountHealthByTargetID[targetID] = .synced
+        skill.updatedAt = Date()
+        manifest.skills[skillID] = skill
+        closeConflictDiff()
+        showToast("已用中心库覆盖 \(targetName)（内存态）")
+    }
+
+    func pullTargetToVault(skillID: String, targetID: String) {
+        let targetName = manifest.scanTargets.first { $0.id == targetID }?.name ?? targetID
+        if let vaultService {
+            suppressWatcherEvents()
+            do {
+                try vaultService.pullFromTarget(skillID: skillID, from: targetID, in: &manifest)
+                closeConflictDiff()
+                refreshTrashItems()
+                showToast("已用 \(targetName) 覆盖中心库（旧版本已移入废纸篓）")
+                scanFromDisk(presentSheetIfDiscoveriesFound: false)
+            } catch {
+                pendingErrorMessage = error.localizedDescription
+            }
+            return
+        }
+
+        guard var skill = manifest.skills[skillID] else { return }
+        if !skill.mountedTargets.contains(targetID) {
+            skill.mountedTargets.append(targetID)
+            skill.mountedTargets.sort()
+        }
+        skill.mountHealthByTargetID[targetID] = .synced
+        skill.updatedAt = Date()
+        manifest.skills[skillID] = skill
+        closeConflictDiff()
+        showToast("已用 \(targetName) 覆盖中心库（内存态）")
+    }
+
+    func convertAllLegacySymlinksToRealDirectories() {
+        guard !isConvertingLegacySymlinks else { return }
+
+        if let service = vaultService {
+            suppressWatcherEvents()
+            isConvertingLegacySymlinks = true
+            let snapshot = manifest
+            let vaultSession = vaultSessionGeneration
+            Task { @MainActor in
+                let outcome: Result<(ScanResult, Int, [String]), Error>
+                do {
+                    let value = try await Task.detached(priority: .userInitiated) {
+                        var working = snapshot
+                        let result = service.convertLegacySymlinksToRealDirectories(in: &working)
+                        let scanned = try service.scannerService.scan(manifest: working)
+                        return (scanned, result.convertedCount, result.failures)
+                    }.value
+                    outcome = .success(value)
+                } catch {
+                    outcome = .failure(error)
+                }
+                guard !Task.isCancelled, vaultSession == self.vaultSessionGeneration else {
+                    if vaultSession == self.vaultSessionGeneration {
+                        self.isConvertingLegacySymlinks = false
+                    }
+                    return
+                }
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    switch outcome {
+                    case .success(let (scanned, convertedCount, failures)):
+                        self.manifest = self.mergeDiskScanManifest(scanned.manifest, snapshot: snapshot)
+                        self.persistManifestIfLive()
+                        self.discoveries = scanned.discoveries
+                        self.listRevision += 1
+                        self.reconcileSelection()
+                        self.suppressWatcherEvents()
+                        self.refreshTrashItems()
+                        if failures.isEmpty {
+                            self.showToast(
+                                convertedCount > 0
+                                    ? "已将 \(convertedCount) 处遗留软链转为真实目录"
+                                    : "没有需要转换的遗留软链"
+                            )
+                        } else {
+                            self.pendingErrorMessage = failures.joined(separator: "\n")
+                            self.showToast("已转换 \(convertedCount) 处，另有 \(failures.count) 处失败")
+                        }
+                    case .failure(let error):
+                        if !(error is CancellationError) {
+                            self.pendingErrorMessage = error.localizedDescription
+                        }
+                    }
+                    self.isConvertingLegacySymlinks = false
+                }
+            }
+            return
+        }
+
+        var converted = 0
+        for (skillID, var skill) in manifest.skills {
+            var changed = false
+            for (targetID, health) in skill.mountHealthByTargetID {
+                if case .conflict(let reason) = health, reason.contains("软链") {
+                    if !skill.mountedTargets.contains(targetID) {
+                        skill.mountedTargets.append(targetID)
+                        skill.mountedTargets.sort()
+                    }
+                    skill.mountHealthByTargetID[targetID] = .synced
+                    converted += 1
+                    changed = true
+                }
+            }
+            if changed {
+                skill.updatedAt = Date()
+                manifest.skills[skillID] = skill
+            }
+        }
+        showToast(converted > 0 ? "已转换 \(converted) 处遗留软链（内存态）" : "没有需要转换的遗留软链")
+    }
+
+    func recordRecentlyAddedSkills(_ newSkillIDs: [String]) {
+        let valid = newSkillIDs.filter { manifest.skills[$0] != nil }
+        guard !valid.isEmpty else { return }
+        var combined = recentlyAddedSkillIDs.filter { manifest.skills[$0] != nil }
+        for id in valid where !combined.contains(id) {
+            combined.append(id)
+        }
+        recentlyAddedSkillIDs = combined
+    }
+
+    func clearRecentlyAddedSkillIDs() {
+        recentlyAddedSkillIDs = []
+    }
+
+    func openIncrementalSummaryPrompt(for skillIDs: [String]? = nil) {
+        if let skillIDs {
+            recentlyAddedSkillIDs = skillIDs.filter { manifest.skills[$0] != nil }
+        }
+        preferredPromptMode = .incrementalSummarizeAndAssign
+        isPresentingBatchSummarySheet = true
+    }
+
+    func profilesContaining(skillID: String) -> [SkillProfile] {
+        manifest.profiles.filter { $0.skillIDs.contains(skillID) }
+    }
+
+    var unorganizedSkillIDs: [String] {
+        let assigned = Set(manifest.profiles.flatMap(\.skillIDs))
+        return allSkillsSorted.compactMap { skill in
+            let manual = skill.userSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let ai = skill.aiSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let missingSummary = manual.isEmpty && ai.isEmpty
+            let unassigned = !assigned.contains(skill.id)
+            return (missingSummary || unassigned) ? skill.id : nil
+        }
+    }
+
+    func requestDeleteSkill(skillID: String) {
+        do {
+            if let vaultService {
+                pendingDeleteSkillPlan = try vaultService.planDeleteSkill(skillID: skillID, in: manifest)
+            } else {
+                pendingDeleteSkillPlan = try VaultService.buildDeleteSkillPlan(skillID: skillID, in: manifest)
+            }
+        } catch {
+            pendingErrorMessage = error.localizedDescription
+        }
+    }
+
+    func confirmDeleteSkill(skillID: String, trashDriftedTargets: Bool = false) {
+        pendingDeleteSkillPlan = nil
+        guard let skill = manifest.skills[skillID] else { return }
+        let folderName = skill.folderName
+
+        if let vaultService {
+            guard !isDeletingSkill else { return }
+            isDeletingSkill = true
+            suppressWatcherEvents()
+            defer { isDeletingSkill = false }
+            do {
+                let outcome = try vaultService.deleteSkill(
+                    skillID: skillID,
+                    unmountTargets: true,
+                    trashDriftedTargets: trashDriftedTargets,
+                    in: &manifest
+                )
+                recentlyAddedSkillIDs.removeAll { $0 == skillID }
+                listRevision += 1
+                reconcileSelection()
+                refreshTrashItems()
+                suppressWatcherEvents()
+                showToast(deleteToastMessage(folderName: folderName, prune: outcome.profilePrune))
+            } catch let error as SkillServiceError {
+                if case .directoryDrifted = error {
+                    pendingErrorMessage = "目标目录存在未同步的本地修改，请先对比差异，或确认将其一并移入废纸篓后再删除。"
+                } else {
+                    pendingErrorMessage = error.localizedDescription
+                }
+            } catch {
+                pendingErrorMessage = error.localizedDescription
+            }
+            return
+        }
+
+        manifest.skills.removeValue(forKey: skillID)
+        let prune = VaultService.pruneMissingSkillsFromProfiles(removedSkillIDs: [skillID], in: &manifest)
+        recentlyAddedSkillIDs.removeAll { $0 == skillID }
+        listRevision += 1
+        reconcileSelection()
+        showToast(deleteToastMessage(folderName: folderName, prune: prune) + "（内存态）")
+    }
+
+    func toggleSkillProfileMembership(skillID: String, profileID: String) {
+        guard let profile = manifest.profiles.first(where: { $0.id == profileID }) else { return }
+        let alreadyMember = profile.skillIDs.contains(skillID)
+        updateSkillProfileMembership(
+            skillID: skillID,
+            addToProfiles: alreadyMember ? [] : [profile.id],
+            removeFromProfiles: alreadyMember ? [profile.id] : []
+        )
+    }
+
+    func addSkill(_ skillID: String, toProfileNamed rawName: String) {
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        updateSkillProfileMembership(skillID: skillID, addToProfiles: [name], removeFromProfiles: [])
+    }
+
+    func updateSkillProfileMembership(
+        skillID: String,
+        addToProfiles: [String],
+        removeFromProfiles: [String]
+    ) {
+        do {
+            let outcome: ProfileMembershipOutcome
+            if let vaultService {
+                suppressWatcherEvents()
+                outcome = try vaultService.updateProfileMemberships(
+                    skillID: skillID,
+                    addToProfiles: addToProfiles,
+                    removeFromProfiles: removeFromProfiles,
+                    in: &manifest
+                )
+                suppressWatcherEvents()
+            } else {
+                outcome = try VaultService.applyProfileMembershipUpdate(
+                    skillID: skillID,
+                    addToProfiles: addToProfiles,
+                    removeFromProfiles: removeFromProfiles,
+                    in: &manifest
+                )
+            }
+            reconcileSelection()
+            if !outcome.removedEmptyProfileNames.isEmpty {
+                showToast("已移出并自动清理空场景「\(outcome.removedEmptyProfileNames.joined(separator: "、"))」")
+            } else if !outcome.createdProfileNames.isEmpty {
+                showToast("已新建场景「\(outcome.createdProfileNames.joined(separator: "、"))」并加入")
+            } else if !outcome.addedProfileNames.isEmpty {
+                showToast("已加入场景「\(outcome.addedProfileNames.joined(separator: "、"))」")
+            } else if !outcome.removedProfileNames.isEmpty {
+                showToast("已从场景「\(outcome.removedProfileNames.joined(separator: "、"))」移出")
+            }
+        } catch {
+            pendingErrorMessage = error.localizedDescription
+        }
+    }
+
+    func importLocalSkillDirectory(from directoryURL: URL) {
+        guard let vaultService else {
+            showToast("导入本地 Skill 仅在真实模式下可用")
+            return
+        }
+        suppressWatcherEvents()
+        do {
+            let imported = try vaultService.importSkill(from: directoryURL, in: &manifest)
+            selectedFilter = .all
+            selectedSkillID = imported.id
+            recordRecentlyAddedSkills([imported.id])
+            listRevision += 1
+            suppressWatcherEvents()
+            showToast("已导入「\(imported.folderName)」，可一键补简介并归入场景")
+        } catch {
+            pendingErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func deleteToastMessage(folderName: String, prune: ProfilePruneOutcome) -> String {
+        var parts: [String] = ["已将「\(folderName)」移入废纸篓"]
+        if !prune.removedEmptyProfileNames.isEmpty {
+            parts.append("自动删除 \(prune.removedEmptyProfileNames.count) 个空场景")
+        } else if !prune.updatedProfileNames.isEmpty {
+            parts.append("已同步更新 \(prune.updatedProfileNames.count) 个场景")
+        }
+        return parts.joined(separator: "，")
     }
 
     func removeAllMounts(skillID: String) {
@@ -688,25 +1022,27 @@ final class AppState {
         guard let skill = manifest.skills[skillID] else { return }
         let previous = skill.mountedTargets
         guard !previous.isEmpty else {
-            showToast("没有可移除的软链")
+            showToast("没有可卸载的目标副本")
             return
         }
 
         if let vaultService {
             suppressWatcherEvents()
             var failures: [String] = []
+            var removedCount = 0
             for targetID in previous {
                 do {
                     try vaultService.unmount(skillID: skillID, from: targetID, in: &manifest)
+                    removedCount += 1
                 } catch {
                     failures.append(error.localizedDescription)
                 }
             }
             if failures.isEmpty {
-                showToast("已移除 \(previous.count) 处软链")
+                showToast("已卸载 \(removedCount) 处目标副本")
             } else {
                 pendingErrorMessage = failures.joined(separator: "\n")
-                showToast("部分软链未能移除")
+                showToast("部分漂移副本未卸载，请先对比差异")
             }
             return
         }
@@ -718,7 +1054,7 @@ final class AppState {
         skill.mountedTargets = []
         skill.updatedAt = Date()
         manifest.skills[skillID] = skill
-        showToast("已移除软链（内存态，M4 接入废纸篓）")
+        showToast("已卸载所有目标副本（内存态）")
     }
 
     func applySelectedDiscoveries() {
@@ -767,17 +1103,25 @@ final class AppState {
                 withTransaction(tx) {
                     switch outcome {
                     case .success(let (scanned, failures)):
+                        let previousSkillIDs = Set(snapshot.skills.keys)
                         self.manifest = self.mergeDiskScanManifest(scanned.manifest, snapshot: snapshot)
                         self.persistManifestIfLive()
                         self.discoveries = scanned.discoveries
-                        self.danglingSymlinks = scanned.danglingSymlinks
+                        let newlyAdded = Set(self.manifest.skills.keys)
+                            .subtracting(previousSkillIDs)
+                            .sorted()
+                        self.recordRecentlyAddedSkills(newlyAdded)
                         self.listRevision += 1
                         self.reconcileSelection()
                         self.suppressWatcherEvents()
                         self.refreshWatcherPathsIfNeeded()
                         self.refreshTrashItems()
                         if failures.isEmpty {
-                            self.showToast("已完成纳管")
+                            if newlyAdded.isEmpty {
+                                self.showToast("已完成纳管")
+                            } else {
+                                self.showToast("已纳管 \(newlyAdded.count) 个新 Skill，可点击上方补简介并归入场景")
+                            }
                         } else {
                             self.pendingErrorMessage = failures.joined(separator: "\n")
                             self.showToast("部分 Skill 未能纳管")
@@ -795,6 +1139,7 @@ final class AppState {
         }
 
         var remaining: [DiscoveredSkill] = []
+        let previousSkillIDs = Set(manifest.skills.keys)
         for discovery in discoveries {
             guard discovery.isSelected else {
                 remaining.append(discovery)
@@ -804,11 +1149,11 @@ final class AppState {
             case .skip:
                 remaining.append(discovery)
             case .adopt:
-                if !ingest(discovery, folderName: discovery.folderName) {
+                if !ingest(discovery, folderName: discovery.folderName, attachSourceTarget: true) {
                     remaining.append(discovery)
                 }
             case .renameCoexist(let newName):
-                if !ingest(discovery, folderName: newName) {
+                if !ingest(discovery, folderName: newName, attachSourceTarget: false) {
                     remaining.append(discovery)
                 }
             case .mergeDeduplicate:
@@ -825,9 +1170,20 @@ final class AppState {
                     break
                 }
                 overwriteSkill(existingSkillID: existingID, with: discovery)
+            case .pushVaultToTarget:
+                guard let existingID = existingSkillID(for: discovery.conflict),
+                      manifest.skills[existingID] != nil else {
+                    remaining.append(discovery)
+                    break
+                }
+                mergeMount(existingSkillID: existingID, sourceTargetID: discovery.sourceTargetID)
             }
         }
         discoveries = remaining
+        let newlyAdded = Set(manifest.skills.keys)
+            .subtracting(previousSkillIDs)
+            .sorted()
+        recordRecentlyAddedSkills(newlyAdded)
         if let selectedDiscoveryID, !discoveries.contains(where: { $0.id == selectedDiscoveryID }) {
             self.selectedDiscoveryID = filteredDiscoveries.first?.id
         }
@@ -859,7 +1215,6 @@ final class AppState {
             }
             return
         }
-
         suppressWatcherEvents()
         scanGeneration += 1
         let generation = scanGeneration
@@ -888,7 +1243,6 @@ final class AppState {
                     self.manifest = self.mergeDiskScanManifest(result.manifest, snapshot: snapshot)
                     self.persistManifestIfLive()
                     self.discoveries = result.discoveries
-                    self.danglingSymlinks = result.danglingSymlinks
                     self.listRevision += 1
                     self.reconcileSelection()
                     if presentSheetIfDiscoveriesFound, !self.discoveries.isEmpty {
@@ -906,27 +1260,9 @@ final class AppState {
         }
     }
 
-    func healDanglingSymlinks() {
-        isConfirmingHealDangling = false
-        guard let vaultService else {
-            showToast("内存态无法修复软链")
-            return
-        }
-        suppressWatcherEvents()
-        do {
-            let removed = try vaultService.healDanglingSymlinks(in: manifest)
-            showToast("已清理 \(removed.count) 个悬空软链")
-        } catch {
-            pendingErrorMessage = error.localizedDescription
-            return
-        }
-        scanFromDisk(presentSheetIfDiscoveriesFound: false)
-    }
-
     func updateVaultRootPath(_ newPath: String, userDefaults: UserDefaults? = nil) {
         let trimmed = newPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        
         vaultSessionGeneration += 1
         scanGeneration += 1
         scanTask?.cancel()
@@ -937,10 +1273,6 @@ final class AppState {
         manifestReloadDebounceTask?.cancel()
         manifestReloadDebounceTask = nil
         hasPendingManifestReload = false
-        cancelBatchSummary()
-        batchSummaryStates = [:]
-        generatingSummarySkillIDs.removeAll()
-        pendingOverwriteManualSkillID = nil
         closeConflictDiff()
         profileEditorContext = nil
         pendingProfileApplyID = nil
@@ -948,8 +1280,8 @@ final class AppState {
         isScanning = false
         isAdopting = false
         pendingConflictAlert = nil
+        pendingDriftedUnmount = nil
         pendingRemoveMountsSkillID = nil
-        isConfirmingHealDangling = false
 
         let expanded = (trimmed as NSString).expandingTildeInPath
         let url = URL(fileURLWithPath: expanded, isDirectory: true)
@@ -966,7 +1298,6 @@ final class AppState {
             pendingErrorMessage = error.localizedDescription
         }
         discoveries = []
-        danglingSymlinks = []
         selectedSkillID = nil
         selectedDiscoveryID = nil
         refreshTrashItems()
@@ -1027,7 +1358,6 @@ final class AppState {
         var added = 0
         var changed = false
 
-        
         for index in manifest.scanTargets.indices {
             if manifest.scanTargets[index].id == "gemini-config-global",
                manifest.scanTargets[index].name == "Gemini Config (Global)" {
@@ -1036,7 +1366,6 @@ final class AppState {
             }
         }
 
-        
         let knownIDs = Set(Self.knownGlobalTargetCandidates.map(\.id))
         let referencedByProfiles = Set(manifest.profiles.map(\.targetID))
         let referencedByMounts = Set(manifest.skills.values.flatMap(\.mountedTargets))
@@ -1058,7 +1387,6 @@ final class AppState {
             }
         }
 
-        
         for item in Self.knownGlobalTargetCandidates {
             if dismissed.contains(item.id) {
                 continue
@@ -1078,8 +1406,7 @@ final class AppState {
                     id: item.id,
                     name: item.name,
                     path: item.path,
-                    type: .global,
-                    mountMode: .symlink
+                    type: .global
                 )
             )
             added += 1
@@ -1106,7 +1433,7 @@ final class AppState {
         userDefaults.set(Array(ids).sorted(), forKey: Self.dismissedGlobalTargetIDsDefaultsKey)
     }
 
-    func addCustomGlobalTarget(name: String, path: String, mountMode: MountMode) {
+    func addCustomGlobalTarget(name: String, path: String) {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty, !trimmedPath.isEmpty else { return }
@@ -1126,19 +1453,11 @@ final class AppState {
                 id: id,
                 name: trimmedName,
                 path: trimmedPath,
-                type: .global,
-                mountMode: mountMode
+                type: .global
             )
         )
         persistManifestIfLive()
         refreshWatcherPathsIfNeeded()
-    }
-
-    func updateTargetMountMode(id: String, mode: MountMode) {
-        guard let index = manifest.scanTargets.firstIndex(where: { $0.id == id }) else { return }
-        guard manifest.scanTargets[index].mountMode != mode else { return }
-        manifest.scanTargets[index].mountMode = mode
-        persistManifestIfLive()
     }
 
     func removeTarget(id: String) {
@@ -1181,7 +1500,6 @@ final class AppState {
         }
     }
 
-    
     func beginAddingLocalProject(at directoryURL: URL) {
         let standardizedURL = directoryURL.standardizedFileURL
         if let vaultService {
@@ -1202,7 +1520,6 @@ final class AppState {
         pendingLocalProjectSetup = PendingLocalProjectSetup(projectURL: standardizedURL)
     }
 
-    
     @discardableResult
     func confirmAddingLocalProject(
         projectURL: URL,
@@ -1250,7 +1567,6 @@ final class AppState {
     }
 
     private func addDetectedLocalProjectTargets(_ detected: [DetectedLocalProjectTarget]) {
-        let mountMode = defaultMountMode
         let hasMultipleInBatch = detected.count > 1
         var addedTargets: [MountTarget] = []
         var existingMatchID: String?
@@ -1282,8 +1598,7 @@ final class AppState {
                 id: id,
                 name: displayName,
                 path: standardizedPath,
-                type: .project,
-                mountMode: mountMode
+                type: .project
             )
             manifest.scanTargets.append(newTarget)
             addedTargets.append(newTarget)
@@ -1308,11 +1623,6 @@ final class AppState {
                 scanFromDisk(presentSheetIfDiscoveriesFound: true)
             }
         }
-    }
-
-    private var defaultMountMode: MountMode {
-        let raw = userDefaults.string(forKey: Self.defaultMountModeDefaultsKey) ?? MountMode.symlink.rawValue
-        return MountMode(rawValue: raw) ?? .symlink
     }
 
     func revealInFinder(skillID: String) {
@@ -1357,7 +1667,7 @@ final class AppState {
         guard let discovery = discoveries.first(where: { $0.id == discoveryID }) else { return }
         conflictDiffGeneration += 1
         let generation = conflictDiffGeneration
-        activeConflictDiffDiscoveryID = discoveryID
+        activeConflictDiffContext = .discovery(discoveryID)
         activeConflictDiff = nil
         activeConflictDiffError = nil
         guard let service = vaultService else {
@@ -1370,6 +1680,56 @@ final class AppState {
         let folderName = discovery.folderName
         let vaultURL = conflictVaultURL(for: discovery, vaultRoot: service.vaultRootURL)
         let incomingURL = conflictIncomingURL(for: discovery)
+        loadDirectoryDiffAsync(
+            generation: generation,
+            vaultURL: vaultURL,
+            incomingURL: incomingURL,
+            folderName: folderName
+        )
+    }
+
+    func openMountedDriftDiff(skillID: String, targetID: String) {
+        guard let skill = manifest.skills[skillID],
+              let target = manifest.scanTargets.first(where: { $0.id == targetID }) else { return }
+        conflictDiffGeneration += 1
+        let generation = conflictDiffGeneration
+        activeConflictDiffContext = .mountedDrift(skillID: skillID, targetID: targetID, targetName: target.name)
+        activeConflictDiff = nil
+        activeConflictDiffError = nil
+        guard let service = vaultService else {
+            let mockDiscovery = DiscoveredSkill(
+                id: UUID(),
+                folderName: skill.folderName,
+                discoveredPath: target.expandedURL.appendingPathComponent(skill.folderName, isDirectory: true).path,
+                sourceTargetID: targetID,
+                nativeName: skill.nativeName,
+                nativeDescription: skill.nativeDescription + "\n（目标目录已修改）",
+                directoryContentHash: "",
+                estimatedTokens: skill.estimatedTokens + 40,
+                conflict: .contentDiffers(existingSkillID: skill.id),
+                resolution: .skip,
+                isSelected: false
+            )
+            activeConflictDiff = SkillDiffService.mockDiff(for: mockDiscovery, existingSkill: skill)
+            isLoadingConflictDiff = false
+            return
+        }
+        let vaultURL = service.vaultRootURL.appendingPathComponent(skill.folderName, isDirectory: true)
+        let targetURL = target.expandedURL.appendingPathComponent(skill.folderName, isDirectory: true)
+        loadDirectoryDiffAsync(
+            generation: generation,
+            vaultURL: vaultURL,
+            incomingURL: targetURL,
+            folderName: skill.folderName
+        )
+    }
+
+    private func loadDirectoryDiffAsync(
+        generation: Int,
+        vaultURL: URL,
+        incomingURL: URL,
+        folderName: String
+    ) {
         isLoadingConflictDiff = true
         Task { @MainActor in
             let outcome: Result<SkillDirectoryDiff, Error>
@@ -1400,12 +1760,11 @@ final class AppState {
 
     func closeConflictDiff() {
         conflictDiffGeneration += 1
-        activeConflictDiffDiscoveryID = nil
+        activeConflictDiffContext = nil
         activeConflictDiff = nil
         activeConflictDiffError = nil
         isLoadingConflictDiff = false
     }
-
 
     func applyConflictDecision(_ resolution: ConflictResolution, for discoveryID: UUID) {
         if let index = discoveries.firstIndex(where: { $0.id == discoveryID }) {
@@ -1472,7 +1831,6 @@ final class AppState {
 
     func refreshTrashItems() {
         guard let service = vaultService else {
-            
             isLoadingTrash = false
             return
         }
@@ -1575,7 +1933,6 @@ final class AppState {
             totalTokens: skills.reduce(0) { $0 + $1.estimatedTokens }
         )
     }
-
 
     func tokenBudget(forProfileID profileID: String) -> TokenBudgetSummary {
         guard let profile = manifest.profiles.first(where: { $0.id == profileID }) else {
@@ -1762,13 +2119,12 @@ final class AppState {
                     self.manifest = self.mergeDiskScanManifest(scanned.manifest, snapshot: snapshot)
                     self.persistManifestIfLive()
                     self.discoveries = scanned.discoveries
-                    self.danglingSymlinks = scanned.danglingSymlinks
                     self.listRevision += 1
                     self.reconcileSelection()
                     self.suppressWatcherEvents()
                     self.refreshWatcherPathsIfNeeded()
                     if applied.isFullySucceeded {
-                        self.showToast("已挂载 \(applied.mountedSkillIDs.count) 个，已卸载 \(applied.unmountedSkillIDs.count) 个")
+                        self.showToast("已部署 \(applied.mountedSkillIDs.count) 个，已卸载 \(applied.unmountedSkillIDs.count) 个")
                     } else {
                         self.pendingErrorMessage = applied.failures
                             .map { "[\($0.action)] \($0.skillID)：\($0.reason)" }
@@ -1786,120 +2142,6 @@ final class AppState {
         }
     }
 
-    func updateAISettings(_ updated: AISummarySettings) {
-        aiSettings = updated
-        updated.save(to: userDefaults)
-    }
-
-    func loadAPIKey(for provider: AISummaryProvider) -> String {
-        do {
-            let value = try secretStore.readSecret(account: provider.keychainAccount) ?? ""
-            return value.trimmingCharacters(in: .whitespacesAndNewlines)
-        } catch {
-            pendingErrorMessage = error.localizedDescription
-            return ""
-        }
-    }
-
-    func saveAPIKey(_ key: String, for provider: AISummaryProvider) {
-        do {
-            try secretStore.saveSecret(key, account: provider.keychainAccount)
-        } catch {
-            pendingErrorMessage = error.localizedDescription
-        }
-    }
-
-    func hasAPIKey(for provider: AISummaryProvider) -> Bool {
-        let value = (try? secretStore.readSecret(account: provider.keychainAccount)) ?? ""
-        return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    func testAIConnection(draftSettings: AISummarySettings, draftAPIKey: String) {
-        guard !isTestingAIConnection else { return }
-        isTestingAIConnection = true
-        aiConnectionTestMessage = nil
-        let service = aiSummaryService
-        let trimmed = draftAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let apiKey = trimmed.isEmpty ? nil : trimmed
-        Task { @MainActor in
-            do {
-                let reply = try await service.testConnection(settings: draftSettings, apiKey: apiKey)
-                self.isTestingAIConnection = false
-                self.aiConnectionTestMessage = "连接成功：\(reply)"
-            } catch {
-                self.isTestingAIConnection = false
-                self.aiConnectionTestMessage = error.localizedDescription
-            }
-        }
-    }
-
-    func requestGenerateAISummary(for skillID: String) {
-        guard aiSettings.isEnabled else {
-            showToast("请先在设置中启用 AI 简介")
-            return
-        }
-        guard let skill = manifest.skills[skillID] else { return }
-        if Self.hasManualSummary(skill) {
-            pendingOverwriteManualSkillID = skillID
-            return
-        }
-        generateAISummary(for: skillID, strategy: .replaceManual)
-    }
-
-    func generateAISummary(for skillID: String, strategy: AISummaryApplyStrategy) {
-        pendingOverwriteManualSkillID = nil
-        guard manifest.skills[skillID] != nil else { return }
-        guard !generatingSummarySkillIDs.contains(skillID) else { return }
-        guard aiSettings.isEnabled else {
-            showToast("请先在设置中启用 AI 简介")
-            return
-        }
-        guard let skill = manifest.skills[skillID] else { return }
-        let input = Self.summaryInput(from: skill)
-        let settings = aiSettings
-        let apiKey = Self.nonEmptyKey(loadAPIKey(for: settings.provider))
-        generatingSummarySkillIDs.insert(skillID)
-        let service = aiSummaryService
-        let vaultSession = vaultSessionGeneration
-        Task { @MainActor in
-            defer {
-                if vaultSession == self.vaultSessionGeneration {
-                    self.generatingSummarySkillIDs.remove(skillID)
-                }
-            }
-            do {
-                let summary = try await service.generateSummary(
-                    for: input,
-                    settings: settings,
-                    apiKey: apiKey
-                )
-                guard vaultSession == self.vaultSessionGeneration else { return }
-                guard var current = self.manifest.skills[skillID] else {
-                    self.pendingErrorMessage = "找不到该 Skill"
-                    return
-                }
-                switch strategy {
-                case .replaceManual:
-                    current.userSummary = nil
-                    current.aiSummary = summary
-                    current.summaryBasedOnHash = current.currentSkillMarkdownHash
-                case .saveAsFallback:
-                    current.aiSummary = summary
-                }
-                current.updatedAt = Date()
-                self.manifest.skills[skillID] = current
-                self.persistManifestIfLive()
-                self.showToast("已生成 AI 简介")
-            } catch is CancellationError {
-                return
-            } catch {
-                guard vaultSession == self.vaultSessionGeneration else { return }
-                self.pendingErrorMessage = error.localizedDescription
-            }
-        }
-    }
-
-
     func batchSummaryCandidates(for scope: BatchSummaryScope) -> [SkillItem] {
         manifest.skills.values
             .filter { skill in
@@ -1916,113 +2158,6 @@ final class AppState {
             .sorted { $0.folderName.localizedStandardCompare($1.folderName) == .orderedAscending }
     }
 
-    func startBatchSummary(skillIDs: [String]) {
-        guard !isRunningBatchSummary else { return }
-        var ordered: [String] = []
-        var seen = Set<String>()
-        for id in skillIDs where seen.insert(id).inserted {
-            ordered.append(id)
-        }
-        guard !ordered.isEmpty else {
-            showToast("没有可生成的 Skill")
-            return
-        }
-        guard aiSettings.isEnabled else {
-            showToast("请先在设置中启用 AI 简介")
-            return
-        }
-
-        var states: [String: BatchSummaryItemState] = [:]
-        for id in ordered {
-            states[id] = .pending
-        }
-        batchSummaryStates = states
-        isRunningBatchSummary = true
-        batchSummaryGeneration += 1
-        let generation = batchSummaryGeneration
-        let settings = aiSettings
-        let apiKey = Self.nonEmptyKey(loadAPIKey(for: settings.provider))
-        let service = aiSummaryService
-        batchSummaryTask?.cancel()
-        batchSummaryTask = Task { @MainActor in
-            for id in ordered {
-                if Task.isCancelled || generation != self.batchSummaryGeneration {
-                    break
-                }
-                guard self.manifest.skills[id] != nil else {
-                    self.batchSummaryStates[id] = .failed(reason: "找不到该 Skill")
-                    continue
-                }
-                if let skill = self.manifest.skills[id], Self.hasManualSummary(skill) {
-                    self.batchSummaryStates[id] = .failed(reason: "已有手写简介，已跳过")
-                    continue
-                }
-                self.batchSummaryStates[id] = .running
-                let skill = self.manifest.skills[id]!
-                let input = Self.summaryInput(from: skill)
-                do {
-                    let summary = try await service.generateSummary(
-                        for: input,
-                        settings: settings,
-                        apiKey: apiKey
-                    )
-                    guard generation == self.batchSummaryGeneration, !Task.isCancelled else {
-                        break
-                    }
-                    guard var current = self.manifest.skills[id] else {
-                        self.batchSummaryStates[id] = .failed(reason: "找不到该 Skill")
-                        continue
-                    }
-                    if Self.hasManualSummary(current) {
-                        self.batchSummaryStates[id] = .failed(reason: "已有手写简介，已跳过")
-                        continue
-                    }
-                    current.aiSummary = summary
-                    current.summaryBasedOnHash = current.currentSkillMarkdownHash
-                    current.updatedAt = Date()
-                    self.manifest.skills[id] = current
-                    self.persistManifestIfLive()
-                    self.batchSummaryStates[id] = .succeeded(summary: summary)
-                } catch {
-                    guard generation == self.batchSummaryGeneration else { break }
-                    if error is CancellationError || Task.isCancelled {
-                        self.markBatchCancelled(id)
-                        break
-                    }
-                    self.batchSummaryStates[id] = .failed(reason: error.localizedDescription)
-                }
-            }
-            guard generation == self.batchSummaryGeneration else { return }
-            if Task.isCancelled {
-                self.cancelOutstandingBatchItems()
-            }
-            self.isRunningBatchSummary = false
-            self.batchSummaryTask = nil
-        }
-    }
-
-    func cancelBatchSummary() {
-        batchSummaryGeneration += 1
-        batchSummaryTask?.cancel()
-        batchSummaryTask = nil
-        cancelOutstandingBatchItems()
-        isRunningBatchSummary = false
-    }
-
-    private static func summaryInput(from skill: SkillItem) -> AISummaryInput {
-        AISummaryInput(
-            folderName: skill.folderName,
-            nativeName: skill.nativeName,
-            nativeDescription: skill.nativeDescription,
-            rawSkillMarkdown: skill.rawSkillMarkdown ?? ""
-        )
-    }
-
-    private static func nonEmptyKey(_ key: String) -> String? {
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
     private static func hasManualSummary(_ skill: SkillItem) -> Bool {
         let manual = skill.userSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return !manual.isEmpty
@@ -2031,26 +2166,6 @@ final class AppState {
     private static func hasAISummary(_ skill: SkillItem) -> Bool {
         let summary = skill.aiSummary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return !summary.isEmpty
-    }
-
-    private func markBatchCancelled(_ skillID: String) {
-        switch batchSummaryStates[skillID] {
-        case .pending, .running, .none:
-            batchSummaryStates[skillID] = .cancelled
-        default:
-            break
-        }
-    }
-
-    private func cancelOutstandingBatchItems() {
-        for (id, state) in batchSummaryStates {
-            switch state {
-            case .pending, .running:
-                batchSummaryStates[id] = .cancelled
-            default:
-                break
-            }
-        }
     }
 
     private func toggleMountOnDisk(
@@ -2067,9 +2182,16 @@ final class AppState {
                 showToast("已从 \(targetName) 卸载")
             } else {
                 try vaultService.mount(skillID: skillID, to: targetID, in: &manifest)
-                let mode = manifest.scanTargets.first { $0.id == targetID }?.mountMode ?? .symlink
-                showToast(mode == .copy ? "已复制到 \(targetName)" : "已同步至 \(targetName)")
+                showToast("已复制到 \(targetName)")
             }
+        } catch SkillServiceError.directoryDrifted(let path) {
+            pendingDriftedUnmount = DriftedUnmountAlert(
+                id: UUID(),
+                skillID: skillID,
+                targetID: targetID,
+                targetName: targetName,
+                reason: "目标目录与中心库内容不一致：\(path)"
+            )
         } catch let error as SkillServiceError {
             if !presentConflict(error, skillID: skillID, targetID: targetID, targetName: targetName) {
                 pendingErrorMessage = error.localizedDescription
@@ -2087,12 +2209,12 @@ final class AppState {
     ) -> Bool {
         let reason: String
         switch error {
-        case .targetOccupiedByNonSymlink(let path):
-            reason = "目标位置已被非软链实体或外部软链占用：\(path)"
+        case .targetOccupied(let path):
+            reason = "目标位置已被其他目录或文件占用：\(path)"
         case .duplicateNativeNameOnTarget(let nativeName, let existingFolderName, _):
-            reason = "同一目标已挂载同名 Skill「\(existingFolderName)」（\(nativeName)）"
-        case .copyModeDrift(let path):
-            reason = "副本与中心库不一致：\(path)"
+            reason = "同一目标已存在同名 Skill「\(existingFolderName)」（\(nativeName)）"
+        case .directoryDrifted(let path):
+            reason = "目标目录与中心库不一致：\(path)"
         case .unsafeUnmountTarget(_, let detail):
             reason = detail
         default:
@@ -2230,11 +2352,15 @@ final class AppState {
             mergedSkills[id] = diskSkill
         }
         merged.skills = mergedSkills
+        let removedFromDisk = Set(snapshot.skills.keys).subtracting(scanned.skills.keys)
+        if !removedFromDisk.isEmpty {
+            _ = VaultService.pruneMissingSkillsFromProfiles(removedSkillIDs: removedFromDisk, in: &merged)
+        }
         return merged
     }
 
     private var isWatcherBusy: Bool {
-        isScanning || isAdopting || isApplyingProfile || isRunningBatchSummary
+        isScanning || isAdopting || isApplyingProfile || isConvertingLegacySymlinks || isDeletingSkill
     }
 
     private func suppressWatcherEvents() {
@@ -2352,12 +2478,10 @@ final class AppState {
     }
 
     private func conflictIncomingURL(for discovery: DiscoveredSkill) -> URL {
-        let raw = discovery.externalSymlinkTargetPath ?? discovery.discoveredPath
-        let expanded = (raw as NSString).expandingTildeInPath
+        let expanded = (discovery.discoveredPath as NSString).expandingTildeInPath
         return URL(fileURLWithPath: expanded, isDirectory: true)
     }
 
-    
     private func canonicalWatchPath(_ path: String) -> String {
         let expanded = (path as NSString).expandingTildeInPath
         let standardized = (expanded as NSString).standardizingPath
@@ -2388,6 +2512,13 @@ final class AppState {
     }
 
     private func reconcileSelection() {
+        if case .profile(let id) = selectedFilter,
+           !manifest.profiles.contains(where: { $0.id == id }) {
+            selectedFilter = .all
+        }
+        if !recentlyAddedSkillIDs.isEmpty {
+            recentlyAddedSkillIDs = recentlyAddedSkillIDs.filter { manifest.skills[$0] != nil }
+        }
         if let selectedSkillID {
             if manifest.skills[selectedSkillID] == nil {
                 self.selectedSkillID = allSkillsSorted.first?.id
@@ -2431,14 +2562,16 @@ final class AppState {
             showToast("预设无需变更")
             return
         }
-        let mountMode = manifest.scanTargets.first { $0.id == plan.targetID }?.mountMode ?? .symlink
-        let mountedHealth: MountHealth = mountMode == .copy ? .copySynced : .healthy
         var failures: [String] = []
         var unmounted = 0
         var mounted = 0
 
         for skillID in plan.toUnmountSkillIDs {
             guard var skill = manifest.skills[skillID] else { continue }
+            if skill.mountHealthByTargetID[plan.targetID] == .drifted {
+                failures.append("[\(skillID)] 目标目录与中心库内容不一致，已跳过保护")
+                continue
+            }
             skill.mountedTargets.removeAll { $0 == plan.targetID }
             skill.mountHealthByTargetID[plan.targetID] = .unmounted
             skill.updatedAt = Date()
@@ -2457,21 +2590,21 @@ final class AppState {
                     && other.nativeName == skill.nativeName
                     && other.mountedTargets.contains(plan.targetID)
             }) {
-                failures.append("[\(skillID)] 同一目标已挂载同名 Skill「\(other.folderName)」")
+                failures.append("[\(skillID)] 同一目标已存在同名 Skill「\(other.folderName)」")
                 continue
             }
             if !skill.mountedTargets.contains(plan.targetID) {
                 skill.mountedTargets.append(plan.targetID)
                 skill.mountedTargets.sort()
             }
-            skill.mountHealthByTargetID[plan.targetID] = mountedHealth
+            skill.mountHealthByTargetID[plan.targetID] = .synced
             skill.updatedAt = Date()
             manifest.skills[skillID] = skill
             mounted += 1
         }
 
         if failures.isEmpty {
-            showToast("已挂载 \(mounted) 个，已卸载 \(unmounted) 个")
+            showToast("已部署 \(mounted) 个，已卸载 \(unmounted) 个")
         } else {
             pendingErrorMessage = failures.joined(separator: "\n")
             showToast("部分预设项未能应用")
@@ -2508,12 +2641,12 @@ final class AppState {
     }
 
     @discardableResult
-    private func ingest(_ discovery: DiscoveredSkill, folderName: String) -> Bool {
+    private func ingest(_ discovery: DiscoveredSkill, folderName: String, attachSourceTarget: Bool) -> Bool {
         let name = folderName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isValidFolderName(name), manifest.skills[name] == nil else {
             return false
         }
-        manifest.skills[name] = SkillItem(
+        var skill = SkillItem(
             id: name,
             folderName: name,
             nativeName: discovery.nativeName,
@@ -2521,15 +2654,22 @@ final class AppState {
             estimatedTokens: discovery.estimatedTokens,
             updatedAt: Date()
         )
+        if attachSourceTarget, let sourceTargetID = discovery.sourceTargetID {
+            skill.mountedTargets = [sourceTargetID]
+            skill.mountHealthByTargetID[sourceTargetID] = .synced
+        }
+        manifest.skills[name] = skill
         return true
     }
 
     private func mergeMount(existingSkillID: String, sourceTargetID: String?) {
         guard var skill = manifest.skills[existingSkillID] else { return }
-        if let sourceTargetID, !skill.mountedTargets.contains(sourceTargetID) {
-            skill.mountedTargets.append(sourceTargetID)
-            let mode = manifest.scanTargets.first { $0.id == sourceTargetID }?.mountMode ?? .symlink
-            skill.mountHealthByTargetID[sourceTargetID] = mode == .copy ? .copySynced : .healthy
+        if let sourceTargetID {
+            if !skill.mountedTargets.contains(sourceTargetID) {
+                skill.mountedTargets.append(sourceTargetID)
+                skill.mountedTargets.sort()
+            }
+            skill.mountHealthByTargetID[sourceTargetID] = .synced
             skill.updatedAt = Date()
             manifest.skills[existingSkillID] = skill
         }
@@ -2540,6 +2680,13 @@ final class AppState {
         skill.nativeName = discovery.nativeName
         skill.nativeDescription = discovery.nativeDescription
         skill.estimatedTokens = discovery.estimatedTokens
+        if let sourceTargetID = discovery.sourceTargetID {
+            if !skill.mountedTargets.contains(sourceTargetID) {
+                skill.mountedTargets.append(sourceTargetID)
+                skill.mountedTargets.sort()
+            }
+            skill.mountHealthByTargetID[sourceTargetID] = .synced
+        }
         skill.updatedAt = Date()
         manifest.skills[existingSkillID] = skill
     }
@@ -2548,7 +2695,7 @@ final class AppState {
         switch conflict {
         case .identicalDuplicate(let id), .contentDiffers(let id):
             return id
-        case .none, .targetOccupiedByDirectory:
+        case .none:
             return nil
         }
     }

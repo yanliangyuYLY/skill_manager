@@ -252,32 +252,9 @@ final class CoreServicesTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: skill.appendingPathComponent("SKILL.md")), beforeMarkdown)
     }
 
-    func testDanglingSymlinkDetection() throws {
-        let manager = SymlinkManager(vaultRootURL: try makeDirectory("vault"))
-        let dangling = sandbox.appendingPathComponent("dangling")
-        try FileManager.default.createSymbolicLink(
-            at: dangling,
-            withDestinationURL: sandbox.appendingPathComponent("missing-target")
-        )
-        let realFile = sandbox.appendingPathComponent("real.txt")
-        try Data("x".utf8).write(to: realFile)
-        let realLink = sandbox.appendingPathComponent("real-link")
-        try FileManager.default.createSymbolicLink(at: realLink, withDestinationURL: realFile)
-        let directory = try makeDirectory("real-dir")
-
-        XCTAssertFalse(FileManager.default.fileExists(atPath: dangling.path))
-        XCTAssertTrue(manager.itemExistsIncludingDanglingSymlink(at: dangling))
-        XCTAssertTrue(manager.isSymbolicLink(at: dangling))
-        XCTAssertTrue(manager.isSymbolicLink(at: realLink))
-        XCTAssertFalse(manager.isSymbolicLink(at: realFile))
-        XCTAssertFalse(manager.isSymbolicLink(at: directory))
-        XCTAssertFalse(manager.itemExistsIncludingDanglingSymlink(at: sandbox.appendingPathComponent("absent")))
-        XCTAssertFalse(manager.isSymbolicLink(at: sandbox.appendingPathComponent("absent")))
-    }
-
     func testMoveToTrashPreservesContentAndNeverOverwrites() throws {
         let vault = try makeDirectory("vault")
-        let manager = SymlinkManager(vaultRootURL: vault)
+        let manager = DirectoryMountManager(vaultRootURL: vault)
         let source = try makeDirectory("incoming/foo")
         try write("payload", to: "KEEP.txt", under: source)
 
@@ -295,7 +272,7 @@ final class CoreServicesTests: XCTestCase {
         }
 
         let moved = try manager.moveToTrash(itemAt: source)
-        XCTAssertFalse(manager.itemExistsIncludingDanglingSymlink(at: source))
+        XCTAssertNil(LStatEntry.at(source))
         XCTAssertTrue(moved.path.hasPrefix(manager.trashDirectoryURL.path))
         XCTAssertNotNil(moved.lastPathComponent.range(of: #"^\d{8}-\d{6}-foo-\d+$"#, options: .regularExpression))
         XCTAssertEqual(try String(contentsOf: moved.appendingPathComponent("KEEP.txt"), encoding: .utf8), "payload")
@@ -309,62 +286,48 @@ final class CoreServicesTests: XCTestCase {
     func testInspectMountHealthStates() throws {
         let vault = try makeDirectory("vault")
         let skill = try skillDirectory("vault/demo", markdown: "---\nname: demo\n---\nhello\n")
-        let manager = SymlinkManager(vaultRootURL: vault)
+        let manager = DirectoryMountManager(vaultRootURL: vault)
         let targetRoot = try makeDirectory("targets/claude")
-        let symlinkTarget = makeTarget(name: "Claude", path: targetRoot, mode: .symlink)
-        let copyTarget = makeTarget(name: "Copy", path: targetRoot, mode: .copy)
+        let target = makeTarget(name: "Claude", path: targetRoot)
 
-        XCTAssertEqual(manager.inspectMountHealth(skillFolderName: "demo", in: symlinkTarget), .unmounted)
-        if case .conflict = manager.inspectMountHealth(skillFolderName: "../demo", in: symlinkTarget) {
+        XCTAssertEqual(manager.inspectMountHealth(skillFolderName: "demo", in: target), .unmounted)
+        if case .conflict = manager.inspectMountHealth(skillFolderName: "../demo", in: target) {
         } else {
             XCTFail("illegal folder name should be a conflict")
         }
 
-        let link = targetRoot.appendingPathComponent("demo")
-        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: skill)
-        XCTAssertEqual(manager.inspectMountHealth(skillFolderName: "demo", in: symlinkTarget), .healthy)
-
-        try FileManager.default.removeItem(at: link)
-        try FileManager.default.createSymbolicLink(
-            at: link,
-            withDestinationURL: sandbox.appendingPathComponent("missing-skill")
-        )
-        XCTAssertEqual(manager.inspectMountHealth(skillFolderName: "demo", in: symlinkTarget), .dangling)
-
-        try FileManager.default.removeItem(at: link)
-        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: sandbox)
-        if case .conflict = manager.inspectMountHealth(skillFolderName: "demo", in: symlinkTarget) {
+        let mountPoint = targetRoot.appendingPathComponent("demo")
+        try FileManager.default.createSymbolicLink(at: mountPoint, withDestinationURL: skill)
+        if case .conflict = manager.inspectMountHealth(skillFolderName: "demo", in: target) {
         } else {
-            XCTFail("external symlink should conflict")
+            XCTFail("legacy symlink should conflict")
         }
 
-        try FileManager.default.removeItem(at: link)
-        try FileManager.default.createDirectory(at: link, withIntermediateDirectories: true)
-        try Data("occupied".utf8).write(to: link.appendingPathComponent("KEEP.txt"))
-        if case .conflict = manager.inspectMountHealth(skillFolderName: "demo", in: symlinkTarget) {
+        try FileManager.default.removeItem(at: mountPoint)
+        try FileManager.default.createDirectory(at: mountPoint, withIntermediateDirectories: true)
+        try Data("occupied".utf8).write(to: mountPoint.appendingPathComponent("KEEP.txt"))
+        if case .conflict = manager.inspectMountHealth(skillFolderName: "demo", in: target) {
         } else {
-            XCTFail("real directory in symlink mode should conflict")
+            XCTFail("directory without SKILL.md should conflict")
         }
-        XCTAssertEqual(try String(contentsOf: link.appendingPathComponent("KEEP.txt"), encoding: .utf8), "occupied")
 
-        try FileManager.default.removeItem(at: link)
-        try FileManager.default.copyItem(at: skill, to: link)
-        XCTAssertEqual(manager.inspectMountHealth(skillFolderName: "demo", in: copyTarget), .copySynced)
-        try Data("drift".utf8).write(to: link.appendingPathComponent("SKILL.md"))
-        if case .conflict = manager.inspectMountHealth(skillFolderName: "demo", in: copyTarget) {
-        } else {
-            XCTFail("drifted copy should conflict")
-        }
+        try FileManager.default.removeItem(at: mountPoint)
+        try FileManager.default.copyItem(at: skill, to: mountPoint)
+        XCTAssertEqual(manager.inspectMountHealth(skillFolderName: "demo", in: target), .synced)
+
+        try Data("---\nname: demo\n---\ndrift\n".utf8).write(to: mountPoint.appendingPathComponent("SKILL.md"))
+        XCTAssertEqual(manager.inspectMountHealth(skillFolderName: "demo", in: target), .drifted)
         XCTAssertEqual(try String(contentsOf: skill.appendingPathComponent("SKILL.md"), encoding: .utf8), "---\nname: demo\n---\nhello\n")
     }
 
-    func testMountSymlinkIdempotentParentCreationAndDanglingRebuild() throws {
+    func testMountRealDirectoryIdempotentParentCreationAndPushOverwrite() throws {
         let vault = try makeDirectory("vault")
         let skill = try skillDirectory("vault/demo", markdown: "---\nname: demo\n---\nhello\n")
-        let original = try Data(contentsOf: skill.appendingPathComponent("SKILL.md"))
-        let manager = SymlinkManager(vaultRootURL: vault)
+        try write("extra", to: "notes.txt", under: skill)
+        let originalMarkdown = try Data(contentsOf: skill.appendingPathComponent("SKILL.md"))
+        let manager = DirectoryMountManager(vaultRootURL: vault)
         let targetRoot = sandbox.appendingPathComponent("nested/targets")
-        let target = makeTarget(name: "Tools", path: targetRoot, mode: .symlink)
+        let target = makeTarget(name: "Tools", path: targetRoot)
 
         try manager.mount(
             skillFolderName: "  demo  ",
@@ -372,75 +335,38 @@ final class CoreServicesTests: XCTestCase {
             to: target,
             existingMountedSkillsOnTarget: []
         )
-        let link = targetRoot.appendingPathComponent("demo")
-        XCTAssertTrue(manager.isSymbolicLink(at: link))
-        XCTAssertEqual(manager.inspectMountHealth(skillFolderName: "demo", in: target), .healthy)
-        try manager.mount(skillFolderName: "demo", nativeName: "demo", to: target, existingMountedSkillsOnTarget: [])
-        XCTAssertTrue(manager.isSymbolicLink(at: link))
-        XCTAssertEqual(try Data(contentsOf: skill.appendingPathComponent("SKILL.md")), original)
-
-        try FileManager.default.removeItem(at: link)
-        try FileManager.default.createSymbolicLink(
-            at: link,
-            withDestinationURL: sandbox.appendingPathComponent("gone")
-        )
-        try manager.mount(skillFolderName: "demo", nativeName: "demo", to: target, existingMountedSkillsOnTarget: [])
-        XCTAssertEqual(manager.inspectMountHealth(skillFolderName: "demo", in: target), .healthy)
-        XCTAssertEqual(try Data(contentsOf: skill.appendingPathComponent("SKILL.md")), original)
-    }
-
-    func testMountCopyModeAndDrift() throws {
-        let vault = try makeDirectory("vault")
-        let skill = try skillDirectory("vault/demo", markdown: "---\nname: demo\n---\nhello\n")
-        try write("extra", to: "notes.txt", under: skill)
-        let originalMarkdown = try Data(contentsOf: skill.appendingPathComponent("SKILL.md"))
-        let manager = SymlinkManager(vaultRootURL: vault)
-        let targetRoot = try makeDirectory("copy-target")
-        let target = makeTarget(name: "Copy", path: targetRoot, mode: .copy)
-
-        try manager.mount(skillFolderName: "demo", nativeName: "demo", to: target, existingMountedSkillsOnTarget: [])
         let copy = targetRoot.appendingPathComponent("demo")
-        XCTAssertFalse(manager.isSymbolicLink(at: copy))
-        XCTAssertEqual(manager.inspectMountHealth(skillFolderName: "demo", in: target), .copySynced)
-        XCTAssertEqual(try Data(contentsOf: skill.appendingPathComponent("SKILL.md")), originalMarkdown)
-        XCTAssertEqual(try Data(contentsOf: copy.appendingPathComponent("SKILL.md")), originalMarkdown)
-
-        XCTAssertThrowsError(
-            try manager.mount(skillFolderName: "demo", nativeName: "demo", to: target, existingMountedSkillsOnTarget: [])
-        ) { error in
-            guard case SkillServiceError.targetOccupiedByNonSymlink = error else {
-                return XCTFail("unexpected \(error)")
-            }
+        guard case .directory = LStatEntry.at(copy) else {
+            return XCTFail("mount must create a real directory")
         }
+        XCTAssertFalse(LStatEntry.isSymbolicLink(copy))
+        XCTAssertEqual(manager.inspectMountHealth(skillFolderName: "demo", in: target), .synced)
+        XCTAssertEqual(try Data(contentsOf: copy.appendingPathComponent("SKILL.md")), originalMarkdown)
         XCTAssertEqual(try Data(contentsOf: copy.appendingPathComponent("notes.txt")), Data("extra".utf8))
 
-        let symlinkTarget = makeTarget(name: "Link", path: try makeDirectory("link-target"), mode: .symlink)
-        try FileManager.default.createSymbolicLink(
-            at: symlinkTarget.expandedURL.appendingPathComponent("demo"),
-            withDestinationURL: skill
-        )
-        let copyModeOnExistingLink = MountTarget(
-            id: "copy-on-link",
-            name: "Copy",
-            path: symlinkTarget.path,
-            type: .project,
-            mountMode: .copy
-        )
-        try manager.mount(
+        try manager.mount(skillFolderName: "demo", nativeName: "demo", to: target, existingMountedSkillsOnTarget: [])
+        XCTAssertEqual(manager.inspectMountHealth(skillFolderName: "demo", in: target), .synced)
+
+        try Data("---\nname: demo\n---\nlocal-edit\n".utf8).write(to: copy.appendingPathComponent("SKILL.md"))
+        XCTAssertEqual(manager.inspectMountHealth(skillFolderName: "demo", in: target), .drifted)
+        try manager.pushVaultToTarget(
             skillFolderName: "demo",
             nativeName: "demo",
-            to: copyModeOnExistingLink,
+            to: target,
             existingMountedSkillsOnTarget: []
         )
-        XCTAssertTrue(manager.isSymbolicLink(at: symlinkTarget.expandedURL.appendingPathComponent("demo")))
+        XCTAssertEqual(manager.inspectMountHealth(skillFolderName: "demo", in: target), .synced)
+        XCTAssertEqual(try Data(contentsOf: copy.appendingPathComponent("SKILL.md")), originalMarkdown)
+        let trashed = try TrashService(vaultRootURL: vault).listItems()
+        XCTAssertEqual(trashed.count, 1)
     }
 
-    func testMountRefusesOccupiedAndDuplicateNativeName() throws {
+    func testMountRefusesOccupiedLegacySymlinkAndDuplicateNativeName() throws {
         let vault = try makeDirectory("vault")
         let skill = try skillDirectory("vault/demo", markdown: "---\nname: demo\n---\n")
-        let manager = SymlinkManager(vaultRootURL: vault)
+        let manager = DirectoryMountManager(vaultRootURL: vault)
         let targetRoot = try makeDirectory("occupied-target")
-        let target = makeTarget(name: "Tools", path: targetRoot, mode: .symlink)
+        let target = makeTarget(name: "Tools", path: targetRoot)
         let occupied = targetRoot.appendingPathComponent("demo")
         try FileManager.default.createDirectory(at: occupied, withIntermediateDirectories: true)
         try Data("keep".utf8).write(to: occupied.appendingPathComponent("KEEP.txt"))
@@ -448,7 +374,7 @@ final class CoreServicesTests: XCTestCase {
         XCTAssertThrowsError(
             try manager.mount(skillFolderName: "demo", nativeName: "demo", to: target, existingMountedSkillsOnTarget: [])
         ) { error in
-            guard case SkillServiceError.targetOccupiedByNonSymlink(let path) = error else {
+            guard case SkillServiceError.targetOccupied(let path) = error else {
                 return XCTFail("unexpected \(error)")
             }
             XCTAssertEqual(path, occupied.path)
@@ -456,22 +382,18 @@ final class CoreServicesTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: occupied.appendingPathComponent("KEEP.txt"), encoding: .utf8), "keep")
 
         try FileManager.default.removeItem(at: occupied)
-        let external = targetRoot.appendingPathComponent("demo")
-        try FileManager.default.createSymbolicLink(at: external, withDestinationURL: sandbox)
+        let legacyLink = targetRoot.appendingPathComponent("demo")
+        try FileManager.default.createSymbolicLink(at: legacyLink, withDestinationURL: skill)
         XCTAssertThrowsError(
             try manager.mount(skillFolderName: "demo", nativeName: "demo", to: target, existingMountedSkillsOnTarget: [])
         ) { error in
-            guard case SkillServiceError.targetOccupiedByNonSymlink = error else {
+            guard case SkillServiceError.targetOccupied = error else {
                 return XCTFail("unexpected \(error)")
             }
         }
-        XCTAssertTrue(manager.isSymbolicLink(at: external))
-        XCTAssertEqual(
-            try FileManager.default.destinationOfSymbolicLink(atPath: external.path),
-            sandbox.path
-        )
+        XCTAssertTrue(LStatEntry.isSymbolicLink(legacyLink))
 
-        try FileManager.default.removeItem(at: external)
+        try FileManager.default.removeItem(at: legacyLink)
         let other = makeSkill(folder: "demo-v2", native: "demo")
         XCTAssertThrowsError(
             try manager.mount(
@@ -486,7 +408,7 @@ final class CoreServicesTests: XCTestCase {
                 .duplicateNativeNameOnTarget(nativeName: "demo", existingFolderName: "demo-v2", targetName: "Tools")
             )
         }
-        XCTAssertFalse(manager.itemExistsIncludingDanglingSymlink(at: targetRoot.appendingPathComponent("demo")))
+        XCTAssertNil(LStatEntry.at(targetRoot.appendingPathComponent("demo")))
 
         XCTAssertThrowsError(
             try manager.mount(
@@ -500,8 +422,8 @@ final class CoreServicesTests: XCTestCase {
                 return XCTFail("unexpected \(error)")
             }
         }
-        XCTAssertFalse(manager.itemExistsIncludingDanglingSymlink(at: sandbox.appendingPathComponent("escape")))
-        XCTAssertTrue(manager.itemExistsIncludingDanglingSymlink(at: skill))
+        XCTAssertNil(LStatEntry.at(sandbox.appendingPathComponent("escape")))
+        XCTAssertNotNil(LStatEntry.at(skill))
 
         XCTAssertThrowsError(
             try manager.mount(skillFolderName: "missing", nativeName: "missing", to: target, existingMountedSkillsOnTarget: [])
@@ -510,112 +432,43 @@ final class CoreServicesTests: XCTestCase {
         }
     }
 
-    func testUnmountSafety() throws {
+    func testUnmountSafetyAndTrashIfDrifted() throws {
         let vault = try makeDirectory("vault")
         let skill = try skillDirectory("vault/demo", markdown: "---\nname: demo\n---\nhello\n")
         try write("keep", to: "KEEP.txt", under: skill)
-        let manager = SymlinkManager(vaultRootURL: vault)
+        let manager = DirectoryMountManager(vaultRootURL: vault)
         let targetRoot = try makeDirectory("unmount-target")
-        let symlinkTarget = makeTarget(name: "Tools", path: targetRoot, mode: .symlink)
-        let copyTarget = makeTarget(name: "Copy", path: targetRoot, mode: .copy)
+        let target = makeTarget(name: "Tools", path: targetRoot)
 
-        try manager.unmount(skillFolderName: "demo", from: symlinkTarget)
+        try manager.unmount(skillFolderName: "demo", from: target)
 
-        try manager.mount(skillFolderName: "demo", nativeName: "demo", to: symlinkTarget, existingMountedSkillsOnTarget: [])
-        try manager.unmount(skillFolderName: "demo", from: symlinkTarget)
-        XCTAssertFalse(manager.itemExistsIncludingDanglingSymlink(at: targetRoot.appendingPathComponent("demo")))
+        try manager.mount(skillFolderName: "demo", nativeName: "demo", to: target, existingMountedSkillsOnTarget: [])
+        let mountPoint = targetRoot.appendingPathComponent("demo")
+        try manager.unmount(skillFolderName: "demo", from: target)
+        XCTAssertNil(LStatEntry.at(mountPoint))
         XCTAssertEqual(try String(contentsOf: skill.appendingPathComponent("KEEP.txt"), encoding: .utf8), "keep")
 
-        let occupied = targetRoot.appendingPathComponent("demo")
-        try FileManager.default.createDirectory(at: occupied, withIntermediateDirectories: true)
-        try Data("stay".utf8).write(to: occupied.appendingPathComponent("KEEP.txt"))
-        XCTAssertThrowsError(try manager.unmount(skillFolderName: "demo", from: symlinkTarget)) { error in
+        try manager.mount(skillFolderName: "demo", nativeName: "demo", to: target, existingMountedSkillsOnTarget: [])
+        try Data("changed".utf8).write(to: mountPoint.appendingPathComponent("SKILL.md"))
+        XCTAssertThrowsError(try manager.unmount(skillFolderName: "demo", from: target)) { error in
+            XCTAssertEqual(error as? SkillServiceError, .directoryDrifted(path: mountPoint.path))
+        }
+        XCTAssertEqual(try String(contentsOf: mountPoint.appendingPathComponent("SKILL.md"), encoding: .utf8), "changed")
+
+        try manager.unmount(skillFolderName: "demo", from: target, trashIfDrifted: true)
+        XCTAssertNil(LStatEntry.at(mountPoint))
+        XCTAssertEqual(try String(contentsOf: skill.appendingPathComponent("KEEP.txt"), encoding: .utf8), "keep")
+        let trashItems = try TrashService(vaultRootURL: vault).listItems()
+        XCTAssertEqual(trashItems.count, 1)
+
+        try FileManager.default.createSymbolicLink(at: mountPoint, withDestinationURL: skill)
+        XCTAssertThrowsError(try manager.unmount(skillFolderName: "demo", from: target)) { error in
             guard case SkillServiceError.unsafeUnmountTarget = error else {
                 return XCTFail("unexpected \(error)")
             }
         }
-        XCTAssertEqual(try String(contentsOf: occupied.appendingPathComponent("KEEP.txt"), encoding: .utf8), "stay")
-
-        try FileManager.default.removeItem(at: occupied)
-        try FileManager.default.createSymbolicLink(at: occupied, withDestinationURL: sandbox)
-        XCTAssertThrowsError(try manager.unmount(skillFolderName: "demo", from: symlinkTarget)) { error in
-            guard case SkillServiceError.unsafeUnmountTarget = error else {
-                return XCTFail("unexpected \(error)")
-            }
-        }
-        XCTAssertTrue(manager.isSymbolicLink(at: occupied))
-
-        try FileManager.default.removeItem(at: occupied)
-        try FileManager.default.createSymbolicLink(
-            at: occupied,
-            withDestinationURL: skill
-        )
-        try FileManager.default.removeItem(at: skill)
-        try manager.unmount(skillFolderName: "demo", from: symlinkTarget)
-        XCTAssertFalse(manager.itemExistsIncludingDanglingSymlink(at: occupied))
-
-        let restored = try skillDirectory("vault/demo", markdown: "---\nname: demo\n---\nhello\n")
-        try write("keep", to: "KEEP.txt", under: restored)
-        try FileManager.default.copyItem(at: restored, to: occupied)
-        try manager.unmount(skillFolderName: "demo", from: copyTarget)
-        XCTAssertFalse(manager.itemExistsIncludingDanglingSymlink(at: occupied))
-        XCTAssertEqual(try String(contentsOf: restored.appendingPathComponent("KEEP.txt"), encoding: .utf8), "keep")
-
-        try FileManager.default.copyItem(at: restored, to: occupied)
-        try Data("changed".utf8).write(to: occupied.appendingPathComponent("SKILL.md"))
-        XCTAssertThrowsError(try manager.unmount(skillFolderName: "demo", from: copyTarget)) { error in
-            XCTAssertEqual(error as? SkillServiceError, .copyModeDrift(path: occupied.path))
-        }
-        XCTAssertEqual(try String(contentsOf: occupied.appendingPathComponent("SKILL.md"), encoding: .utf8), "changed")
-        XCTAssertEqual(try String(contentsOf: restored.appendingPathComponent("KEEP.txt"), encoding: .utf8), "keep")
-
-        try FileManager.default.removeItem(at: occupied)
-        try FileManager.default.createSymbolicLink(at: occupied, withDestinationURL: restored)
-        XCTAssertThrowsError(try manager.unmount(skillFolderName: "demo", from: copyTarget)) { error in
-            guard case SkillServiceError.unsafeUnmountTarget = error else {
-                return XCTFail("unexpected \(error)")
-            }
-        }
-        XCTAssertTrue(manager.isSymbolicLink(at: occupied))
-        XCTAssertEqual(try String(contentsOf: restored.appendingPathComponent("KEEP.txt"), encoding: .utf8), "keep")
-    }
-
-    func testHealDanglingSymlinksOnly() throws {
-        let vault = try makeDirectory("vault")
-        let skill = try skillDirectory("vault/demo", markdown: "---\nname: demo\n---\n")
-        let manager = SymlinkManager(vaultRootURL: vault)
-        let targetRoot = try makeDirectory("heal-target")
-        let healthy = targetRoot.appendingPathComponent("demo")
-        try FileManager.default.createSymbolicLink(at: healthy, withDestinationURL: skill)
-        let dangling = targetRoot.appendingPathComponent("broken")
-        try FileManager.default.createSymbolicLink(
-            at: dangling,
-            withDestinationURL: sandbox.appendingPathComponent("missing")
-        )
-        let validExternal = targetRoot.appendingPathComponent("outside")
-        try FileManager.default.createSymbolicLink(at: validExternal, withDestinationURL: sandbox)
-        try write("file", to: "plain.txt", under: targetRoot)
-        let nested = try makeDirectory("heal-target/nested")
-        let nestedDangling = nested.appendingPathComponent("inner")
-        try FileManager.default.createSymbolicLink(
-            at: nestedDangling,
-            withDestinationURL: sandbox.appendingPathComponent("also-missing")
-        )
-
-        let removed = try manager.healDanglingSymlinks(in: [makeTarget(name: "Tools", path: targetRoot, mode: .symlink)])
-        XCTAssertEqual(removed.map(\.lastPathComponent), ["broken"])
-        XCTAssertFalse(manager.itemExistsIncludingDanglingSymlink(at: dangling))
-        XCTAssertTrue(manager.isSymbolicLink(at: healthy))
-        XCTAssertTrue(manager.isSymbolicLink(at: validExternal))
-        XCTAssertTrue(manager.itemExistsIncludingDanglingSymlink(at: nestedDangling))
-        XCTAssertEqual(try String(contentsOf: skill.appendingPathComponent("SKILL.md"), encoding: .utf8), "---\nname: demo\n---\n")
-
-        let missingTarget = makeTarget(
-            name: "Missing",
-            path: sandbox.appendingPathComponent("no-target"),
-            mode: .symlink
-        )
-        XCTAssertEqual(try manager.healDanglingSymlinks(in: [missingTarget]), [])
+        XCTAssertTrue(LStatEntry.isSymbolicLink(mountPoint))
+        XCTAssertEqual(try String(contentsOf: skill.appendingPathComponent("KEEP.txt"), encoding: .utf8), "keep")
     }
 
     private enum HashPayload {
@@ -661,8 +514,8 @@ final class CoreServicesTests: XCTestCase {
         }
     }
 
-    private func makeTarget(name: String, path: URL, mode: MountMode) -> MountTarget {
-        MountTarget(id: "target-\(name)", name: name, path: path.path, type: .project, mountMode: mode)
+    private func makeTarget(name: String, path: URL) -> MountTarget {
+        MountTarget(id: "target-\(name)", name: name, path: path.path, type: .project)
     }
 
     private func makeSkill(folder: String, native: String) -> SkillItem {

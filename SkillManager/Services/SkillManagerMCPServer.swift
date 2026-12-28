@@ -4,6 +4,7 @@ import Foundation
 
 enum MCPToolCategory: String, CaseIterable, Identifiable, Hashable, Sendable {
     case targetControl
+    case skillLifecycle
     case summaryAndGrouping
 
     var id: String { rawValue }
@@ -12,6 +13,8 @@ enum MCPToolCategory: String, CaseIterable, Identifiable, Hashable, Sendable {
         switch self {
         case .targetControl:
             return "工具挂载控制"
+        case .skillLifecycle:
+            return "Skill 生命周期与场景"
         case .summaryAndGrouping:
             return "简介与智能分组"
         }
@@ -69,6 +72,27 @@ struct SkillManagerMCPServer: Sendable {
             title: "按场景预设切换 Skill",
             summary: "将指定场景预设一键应用到对应或指定目标工具，支持 exact / additive 模式与 dry_run 预览。",
             category: .targetControl,
+            isReadOnly: false
+        ),
+        MCPToolCatalogItem(
+            name: "add_skill",
+            title: "添加或纳管 Skill 到中心库",
+            summary: "从本机路径导入或纳管野生目录（校验哈希），支持同步写入简介与增量归类场景，未传简介时自动返回 SKILL.md 节选与下一步指引。",
+            category: .skillLifecycle,
+            isReadOnly: false
+        ),
+        MCPToolCatalogItem(
+            name: "delete_skill",
+            title: "安全删除中心库 Skill",
+            summary: "卸载同步目标副本并将中心库目录移入 .trash，自动剔除所有场景中的失效引用并删除空场景，默认保护已修改的漂移副本。",
+            category: .skillLifecycle,
+            isReadOnly: false
+        ),
+        MCPToolCatalogItem(
+            name: "update_skill_profiles",
+            title: "增量更新单个 Skill 所属场景",
+            summary: "将指定 Skill 增量加入已有/新建场景预设或从场景移出（变空自动删除），绝不改动其他 Skill 的分组。",
+            category: .skillLifecycle,
             isReadOnly: false
         ),
         MCPToolCatalogItem(
@@ -236,7 +260,6 @@ struct SkillManagerMCPServer: Sendable {
         }
     }
 
-
     private func handleToolsCall(id: Any, params: [String: Any]) -> [String: Any] {
         guard let toolName = Self.trimmedNonEmpty(params["name"] as? String) else {
             return jsonRPCError(id: id, code: -32602, message: "缺少工具名称 name")
@@ -254,6 +277,12 @@ struct SkillManagerMCPServer: Sendable {
             return jsonRPCResult(id: id, result: callClearTargetSkills(arguments: arguments))
         case "apply_profile":
             return jsonRPCResult(id: id, result: callApplyProfile(arguments: arguments))
+        case "add_skill":
+            return jsonRPCResult(id: id, result: callAddSkill(arguments: arguments))
+        case "delete_skill":
+            return jsonRPCResult(id: id, result: callDeleteSkill(arguments: arguments))
+        case "update_skill_profiles":
+            return jsonRPCResult(id: id, result: callUpdateSkillProfiles(arguments: arguments))
         case "list_skills_needing_summary":
             return jsonRPCResult(id: id, result: callListSkillsNeedingSummary(arguments: arguments))
         case "get_skill_markdown":
@@ -310,7 +339,6 @@ struct SkillManagerMCPServer: Sendable {
                 "name": target.name,
                 "path": target.path,
                 "type": target.type.rawValue,
-                "mount_mode": target.mountMode.rawValue,
                 "directory_exists": dirExists,
                 "mounted_count": mountedSkills.count,
                 "mounted_skill_ids": mountedSkills.map(\.id),
@@ -471,7 +499,7 @@ struct SkillManagerMCPServer: Sendable {
             toMount = validRequested.filter { !mountedIDs.contains($0) }.sorted()
             unchanged = validRequested.filter { mountedIDs.contains($0) }.sorted()
             projectedIDs = mountedIDs.union(toMount)
-        default: // "remove"
+        default:
             toUnmount = validRequested.filter { mountedIDs.contains($0) }.sorted()
             toMount = []
             unchanged = mountedSkills.map(\.id).filter { !validRequestedSet.contains($0) }.sorted()
@@ -741,6 +769,291 @@ struct SkillManagerMCPServer: Sendable {
         }
     }
 
+    private func callAddSkill(arguments: [String: Any]) -> [String: Any] {
+        let rawSourcePath = Self.trimmedNonEmpty(arguments["source_path"] as? String)
+        let discoveryFolderName = Self.trimmedNonEmpty(arguments["discovery_folder_name"] as? String)
+        let sourceTargetIDFilter = Self.trimmedNonEmpty(arguments["source_target_id"] as? String)
+        let requestedFolderName = Self.trimmedNonEmpty(arguments["folder_name"] as? String)
+        let rawAISummary = Self.trimmedNonEmpty(arguments["ai_summary"] as? String)
+        let rawProfileNames = arguments["profile_names"] as? [String] ?? []
+        let rawMountTargetIDs = arguments["mount_target_ids"] as? [String] ?? []
+
+        guard rawSourcePath != nil || discoveryFolderName != nil else {
+            return toolError("请提供 source_path（本地 Skill 目录路径）或 discovery_folder_name（已发现的野生目录名）")
+        }
+
+        let synced: ScanResult
+        do {
+            synced = try loadSyncedScan()
+        } catch {
+            return toolError("扫描中心库与目标状态失败：\(error.localizedDescription)")
+        }
+
+        var manifest = synced.manifest
+        let resolvedSourceURL: URL
+        let resolvedSourceTargetID: String?
+
+        if let rawSourcePath {
+            resolvedSourceURL = Self.expandDirectoryURL(rawSourcePath)
+            let standardizedSource = resolvedSourceURL.resolvingSymlinksInPath().standardizedFileURL.path
+            resolvedSourceTargetID = sourceTargetIDFilter ?? synced.discoveries.first(where: { discovery in
+                URL(fileURLWithPath: discovery.discoveredPath, isDirectory: true)
+                    .resolvingSymlinksInPath()
+                    .standardizedFileURL.path == standardizedSource
+            })?.sourceTargetID
+        } else if let discoveryFolderName {
+            let matches = synced.discoveries.filter { discovery in
+                guard discovery.folderName == discoveryFolderName else { return false }
+                if let sourceTargetIDFilter {
+                    return discovery.sourceTargetID == sourceTargetIDFilter
+                }
+                return true
+            }
+            if matches.isEmpty {
+                return toolError("未在待纳管发现列表中找到目录「\(discoveryFolderName)」，可改传 source_path 直接导入")
+            }
+            if matches.count > 1 {
+                let candidates = matches.map { "\($0.sourceTargetID ?? "unknown"): \($0.discoveredPath)" }
+                    .joined(separator: "; ")
+                return toolError("找到多个同名待纳管目录「\(discoveryFolderName)」，请通过 source_target_id 或 source_path 指定具体来源：\(candidates)")
+            }
+            let chosen = matches[0]
+            resolvedSourceURL = URL(fileURLWithPath: chosen.discoveredPath, isDirectory: true)
+            resolvedSourceTargetID = chosen.sourceTargetID
+        } else {
+            return toolError("缺少有效来源路径")
+        }
+
+        var importedSkill: SkillItem
+        do {
+            importedSkill = try vaultService.importSkill(
+                from: resolvedSourceURL,
+                folderName: requestedFolderName,
+                sourceTargetID: resolvedSourceTargetID,
+                in: &manifest
+            )
+        } catch {
+            return toolError("导入 Skill 失败：\(error.localizedDescription)")
+        }
+
+        var appliedSummary: String?
+        if let rawAISummary {
+            let sanitized = SummaryPromptBuilder.sanitizeSummary(rawAISummary)
+            if !sanitized.isEmpty {
+                importedSkill.aiSummary = sanitized
+                if let currentHash = importedSkill.currentSkillMarkdownHash ?? safeMarkdownHash(for: importedSkill) {
+                    importedSkill.summaryBasedOnHash = currentHash
+                }
+                importedSkill.updatedAt = Date()
+                manifest.skills[importedSkill.id] = importedSkill
+                do {
+                    try vaultService.saveManifest(manifest)
+                } catch {
+                    return toolError("Skill 已入库，但保存简介失败：\(error.localizedDescription)")
+                }
+                appliedSummary = sanitized
+            }
+        }
+
+        var profileUpdatePayload: [String: Any]?
+        if !rawProfileNames.isEmpty {
+            do {
+                let outcome = try vaultService.updateProfileMemberships(
+                    skillID: importedSkill.id,
+                    addToProfiles: rawProfileNames,
+                    removeFromProfiles: [],
+                    in: &manifest
+                )
+                profileUpdatePayload = [
+                    "added_profiles": outcome.addedProfileNames,
+                    "created_profiles": outcome.createdProfileNames,
+                    "unchanged_profiles": outcome.unchangedProfileNames,
+                ]
+            } catch {
+                return toolError("Skill 已入库，但更新场景归属失败：\(error.localizedDescription)")
+            }
+        }
+
+        var mountedToTargets: [String] = []
+        var mountFailures: [[String: Any]] = []
+        let uniqueMountTargets = Array(
+            Set(rawMountTargetIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        ).sorted()
+        for targetID in uniqueMountTargets {
+            do {
+                try vaultService.mount(skillID: importedSkill.id, to: targetID, in: &manifest)
+                mountedToTargets.append(targetID)
+            } catch {
+                mountFailures.append([
+                    "target_id": targetID,
+                    "reason": error.localizedDescription,
+                ])
+            }
+        }
+
+        let finalSkill = manifest.skills[importedSkill.id] ?? importedSkill
+        let needsSummary = Self.trimmed(finalSkill.userSummary).isEmpty && Self.trimmed(finalSkill.aiSummary).isEmpty
+        let assignedProfiles = manifest.profiles
+            .filter { $0.skillIDs.contains(finalSkill.id) }
+            .map(\.name)
+            .sorted()
+        let needsProfileAssignment = assignedProfiles.isEmpty
+
+        let existingProfiles: [[String: Any]] = manifest.profiles.map { profile in
+            [
+                "id": profile.id,
+                "name": profile.name,
+                "target_id": profile.targetID,
+                "skill_count": profile.skillIDs.count,
+                "skill_ids": profile.skillIDs,
+            ]
+        }
+
+        var nextSteps: [String] = []
+        if needsSummary {
+            nextSteps.append("请阅读下方 markdown 字段，用一句不超过 \(SummaryPromptBuilder.maxSummaryCharacters) 字的简体中文总结该 Skill，并调用 update_skill_summaries 写回。")
+        }
+        if needsProfileAssignment {
+            nextSteps.append("根据简介与 existing_profiles，调用 update_skill_profiles 将 \(finalSkill.id) 增量加入最匹配的已有场景（必要时传新场景名自动创建），不要覆盖其他 Skill 的分组。")
+        }
+
+        var payload: [String: Any] = [
+            "skill_id": finalSkill.id,
+            "folder_name": finalSkill.folderName,
+            "native_name": finalSkill.nativeName,
+            "native_description": finalSkill.nativeDescription,
+            "estimated_tokens": finalSkill.estimatedTokens,
+            "mounted_targets": finalSkill.mountedTargets,
+            "newly_mounted_targets": mountedToTargets,
+            "mount_failures": mountFailures,
+            "needs_summary": needsSummary,
+            "needs_profile_assignment": needsProfileAssignment,
+            "assigned_profiles": assignedProfiles,
+            "existing_profiles": existingProfiles,
+            "recommended_next_steps": nextSteps,
+        ]
+        if let appliedSummary {
+            payload["ai_summary"] = appliedSummary
+        }
+        if let profileUpdatePayload {
+            payload["profile_update"] = profileUpdatePayload
+        }
+        if needsSummary || needsProfileAssignment {
+            let fullMarkdown = finalSkill.rawSkillMarkdown ?? ""
+            let truncated = fullMarkdown.count > Self.defaultMaxMarkdownChars
+            payload["markdown_truncated"] = truncated
+            payload["markdown"] = truncated ? String(fullMarkdown.prefix(Self.defaultMaxMarkdownChars)) : fullMarkdown
+            if let hash = finalSkill.currentSkillMarkdownHash {
+                payload["current_skill_md_hash"] = hash
+            }
+        }
+        return toolJSONResult(payload)
+    }
+
+    private func callDeleteSkill(arguments: [String: Any]) -> [String: Any] {
+        guard let skillID = Self.trimmedNonEmpty(arguments["skill_id"] as? String) else {
+            return toolError("缺少必填参数 skill_id")
+        }
+        let unmountTargets = (arguments["unmount_targets"] as? Bool) ?? true
+        let trashDriftedTargets = (arguments["trash_drifted_targets"] as? Bool) ?? false
+        let dryRun = (arguments["dry_run"] as? Bool) ?? false
+
+        let synced: ScanResult
+        do {
+            synced = try loadSyncedScan()
+        } catch {
+            return toolError("扫描中心库与目标状态失败：\(error.localizedDescription)")
+        }
+
+        var manifest = synced.manifest
+        let plan: DeleteSkillPlan
+        do {
+            plan = try vaultService.planDeleteSkill(skillID: skillID, in: manifest)
+        } catch {
+            return toolError("检查待删除 Skill 失败：\(error.localizedDescription)")
+        }
+
+        if dryRun {
+            return toolJSONResult([
+                "skill_id": plan.skillID,
+                "folder_name": plan.folderName,
+                "dry_run": true,
+                "unmount_targets": unmountTargets,
+                "trash_drifted_targets": trashDriftedTargets,
+                "mounted_targets": plan.mountedTargetIDs,
+                "drifted_targets": plan.driftedTargetIDs,
+                "blocked_by_drift": unmountTargets && plan.hasDriftedTargets && !trashDriftedTargets,
+                "affected_profiles": plan.affectedProfileNames,
+                "profiles_to_delete_if_empty": plan.profilesToDeleteIfEmptyNames,
+            ])
+        }
+
+        do {
+            let outcome = try vaultService.deleteSkill(
+                skillID: skillID,
+                unmountTargets: unmountTargets,
+                trashDriftedTargets: trashDriftedTargets,
+                in: &manifest
+            )
+            return toolJSONResult([
+                "skill_id": outcome.skillID,
+                "folder_name": outcome.folderName,
+                "dry_run": false,
+                "trashed_vault_path": outcome.trashedVaultURL.path,
+                "unmounted_targets": outcome.unmountedTargetIDs,
+                "trashed_drifted_targets": outcome.trashedDriftedTargetIDs,
+                "skipped_targets": outcome.skippedTargetIDs,
+                "updated_profiles": outcome.profilePrune.updatedProfileNames,
+                "removed_empty_profiles": outcome.profilePrune.removedEmptyProfileNames,
+            ])
+        } catch {
+            return toolError("删除 Skill 失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func callUpdateSkillProfiles(arguments: [String: Any]) -> [String: Any] {
+        guard let skillID = Self.trimmedNonEmpty(arguments["skill_id"] as? String) else {
+            return toolError("缺少必填参数 skill_id")
+        }
+        let addToProfiles = arguments["add_to_profiles"] as? [String] ?? []
+        let removeFromProfiles = arguments["remove_from_profiles"] as? [String] ?? []
+        guard !addToProfiles.isEmpty || !removeFromProfiles.isEmpty else {
+            return toolError("请至少提供 add_to_profiles 或 remove_from_profiles 中的一项")
+        }
+
+        var manifest: VaultManifest
+        do {
+            manifest = try vaultService.loadManifest()
+        } catch {
+            return toolError("读取中心库清单失败：\(error.localizedDescription)")
+        }
+
+        do {
+            let outcome = try vaultService.updateProfileMemberships(
+                skillID: skillID,
+                addToProfiles: addToProfiles,
+                removeFromProfiles: removeFromProfiles,
+                in: &manifest
+            )
+            let currentProfiles = manifest.profiles
+                .filter { $0.skillIDs.contains(skillID) }
+                .map(\.name)
+                .sorted()
+            return toolJSONResult([
+                "skill_id": outcome.skillID,
+                "has_changes": outcome.hasChanges,
+                "added_profiles": outcome.addedProfileNames,
+                "created_profiles": outcome.createdProfileNames,
+                "removed_profiles": outcome.removedProfileNames,
+                "removed_empty_profiles": outcome.removedEmptyProfileNames,
+                "unchanged_profiles": outcome.unchangedProfileNames,
+                "current_profiles": currentProfiles,
+            ])
+        } catch {
+            return toolError("更新 Skill 所属场景失败：\(error.localizedDescription)")
+        }
+    }
+
     private func callListSkillsNeedingSummary(arguments: [String: Any]) -> [String: Any] {
         let rawScope = Self.trimmedNonEmpty(arguments["scope"] as? String) ?? "missing_only"
         guard let scope = parseScope(rawScope) else {
@@ -903,7 +1216,7 @@ struct SkillManagerMCPServer: Sendable {
                 continue
             }
 
-            let sanitized = AISummaryService.sanitizeSummary(entry.summary)
+            let sanitized = SummaryPromptBuilder.sanitizeSummary(entry.summary)
             guard !sanitized.isEmpty else {
                 failed.append(["skill_id": skillID, "reason": "清洗后简介为空"])
                 continue
@@ -1105,7 +1418,6 @@ struct SkillManagerMCPServer: Sendable {
             "warnings": warnings,
         ])
     }
-
 
     private func loadSyncedScan() throws -> ScanResult {
         let loaded = try vaultService.loadManifest()
@@ -1361,6 +1673,95 @@ struct SkillManagerMCPServer: Sendable {
                         ],
                     ],
                     "required": ["profile_id"],
+                ],
+            ],
+            [
+                "name": "add_skill",
+                "description": "从本机路径导入或纳管野生 Skill 目录到 SkillManager 中心库（执行 SHA-256 哈希校验，不改动原始目录）。可一步传入 ai_summary 与 profile_names 完成补简介与增量场景归类；若未传入，将返回 SKILL.md 原文节选、现有场景预设与推荐下一步指引。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "source_path": [
+                            "type": "string",
+                            "description": "本地 Skill 目录路径（支持 ~，目录内必须含 SKILL.md）。与 discovery_folder_name 二选一。",
+                        ],
+                        "discovery_folder_name": [
+                            "type": "string",
+                            "description": "已扫描发现的待纳管野生 Skill 目录名。与 source_path 二选一。",
+                        ],
+                        "source_target_id": [
+                            "type": "string",
+                            "description": "可选来源目标 ID，当多个目标存在同名野生目录时用于消歧。",
+                        ],
+                        "folder_name": [
+                            "type": "string",
+                            "description": "可选中心库保存目录名，默认使用源目录名。",
+                        ],
+                        "mount_target_ids": [
+                            "type": "array",
+                            "items": ["type": "string"],
+                            "description": "可选目标工具/项目 ID 列表，入库后立即部署真实目录副本。",
+                        ],
+                        "ai_summary": [
+                            "type": "string",
+                            "description": "可选单行简体中文简介（不超过 120 字），传入时同步写入 vault-manifest.json。",
+                        ],
+                        "profile_names": [
+                            "type": "array",
+                            "items": ["type": "string"],
+                            "description": "可选场景预设名称或 ID 列表，增量加入对应场景（不存在的名称将新建不绑定目标的预设）。",
+                        ],
+                    ],
+                ],
+            ],
+            [
+                "name": "delete_skill",
+                "description": "安全删除中心库中的 Skill：先校验并卸载目标同步副本（已漂移目录默认拒绝删除，除非显式传 trash_drifted_targets: true 移入废纸篓），再将中心库目录移入 .trash，并自动从所有场景预设中剔除该 Skill（变空的场景预设自动删除）。支持 dry_run 预览。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "skill_id": [
+                            "type": "string",
+                            "description": "待删除的 Skill ID。",
+                        ],
+                        "unmount_targets": [
+                            "type": "boolean",
+                            "description": "是否同时卸载已挂载的目标副本，默认 true。",
+                        ],
+                        "trash_drifted_targets": [
+                            "type": "boolean",
+                            "description": "当目标目录内容相对中心库已漂移时，是否确认将其移入 .trash 并删除，默认 false（安全拦截）。",
+                        ],
+                        "dry_run": [
+                            "type": "boolean",
+                            "description": "是否仅预览将卸载的目标、漂移状态与受影响/将被清空的场景预设而不执行修改，默认 false。",
+                        ],
+                    ],
+                    "required": ["skill_id"],
+                ],
+            ],
+            [
+                "name": "update_skill_profiles",
+                "description": "增量管理单个 Skill 的场景预设归属（不改动其他 Skill 的分组）：支持增量加入已有场景（传入不存在的名称则新建无目标绑定的预设），或从指定场景移出（场景变空时自动删除）。",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "skill_id": [
+                            "type": "string",
+                            "description": "目标 Skill ID。",
+                        ],
+                        "add_to_profiles": [
+                            "type": "array",
+                            "items": ["type": "string"],
+                            "description": "要增量加入的场景预设名称或 ID 列表（名称不存在时自动创建未绑定目标的场景预设）。",
+                        ],
+                        "remove_from_profiles": [
+                            "type": "array",
+                            "items": ["type": "string"],
+                            "description": "要移出的场景预设名称或 ID 列表（移出后若预设变空将自动删除）。",
+                        ],
+                    ],
+                    "required": ["skill_id"],
                 ],
             ],
             [
