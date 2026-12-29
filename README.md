@@ -4,14 +4,14 @@
 
 # Skill Manager
 
-**A native macOS asset hub for AI Agent Skills — central vault, lossless toggling, human-readable summaries, and built-in MCP control.**
+**A native macOS asset hub for AI Agent Skills — central vault, verified real-directory sync, human-readable summaries, and built-in MCP control.**
 
 [English](README.md) · [简体中文](README.zh-CN.md)
 
 [![Platform](https://img.shields.io/badge/macOS-14.0%2B-000000?logo=apple&logoColor=white)](https://github.com/yanliangyuYLY/skill_manager/releases)
 [![Swift](https://img.shields.io/badge/Swift-5.9%2B-F05138?logo=swift&logoColor=white)](Package.swift)
 [![UI](https://img.shields.io/badge/SwiftUI-Native-0A84FF)](SkillManager/Views)
-[![MCP](https://img.shields.io/badge/MCP-stdio%20Server-6E56CF)](#mcp-server-integration)
+[![MCP](https://img.shields.io/badge/MCP-13%20Tools%20(stdio)-6E56CF)](#mcp-server-integration)
 [![Release](https://img.shields.io/github/v/release/yanliangyuYLY/skill_manager?include_prereleases&label=Release)](https://github.com/yanliangyuYLY/skill_manager/releases)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
 
@@ -46,24 +46,25 @@ If you use multiple AI coding agents (**Claude Code**, **Cursor**, **Codex**, **
 2. **Context window bloat vs. fear of deleting**: Enabling every skill bloats the LLM context window and causes conflicting triggers, yet deleting unused skills means hunting them down again later.
 3. **LLM-facing descriptions aren't human-friendly**: `SKILL.md` frontmatter `description` fields are written as verbose English trigger rules for models, not quick summaries for humans.
 
-**Skill Manager** solves this with a **Single Source of Truth (SSOT)** architecture:
+**Skill Manager** solves this with a **Single Source of Truth (SSOT)** architecture built on verified real-directory syncing:
 
 ```mermaid
 flowchart LR
-    Vault["Central Vault (~/.skill-vault/)<br/>Original Skill Folders (Read-Only)"]
+    Vault["Central Vault (~/.skill-vault/)<br/>Original Skill Folders"]
     Manifest["vault-manifest.json<br/>Summaries, Notes, Tags, Profiles"]
 
     Vault --- Manifest
-    Vault -- Symlink / Copy --> Claude["~/.claude/skills"]
-    Vault -- Symlink / Copy --> Cursor["~/.cursor/skills"]
-    Vault -- Symlink / Copy --> Codex["~/.codex/skills"]
-    Vault -- Symlink / Copy --> Antigravity["~/.gemini/config/skills"]
-    Vault -- Symlink / Copy --> Project["~/Projects/your-app/.claude/skills"]
+    Vault -- Verified Copy Sync --> Claude["~/.claude/skills"]
+    Vault -- Verified Copy Sync --> Cursor["~/.cursor/skills"]
+    Vault -- Verified Copy Sync --> Codex["~/.codex/skills"]
+    Vault -- Verified Copy Sync --> Antigravity["~/.gemini/config/skills"]
+    Vault -- Verified Copy Sync --> Project["~/Projects/your-app/.claude/skills"]
 ```
 
-- **Central Vault**: Every adopted skill lives once in `~/.skill-vault/` (customizable).
-- **Lossless Enable / Disable**: Toggling a skill on or off only creates or removes a symlink (or falls back to `Copy Mode` for tools that do not follow symlinks). Your original files stay intact in the vault.
-- **Strict Sidecar Metadata**: Skill Manager **never modifies `SKILL.md`** or any original file inside a skill folder. All custom summaries, AI summaries, notes, tags, and profiles are stored separately in `vault-manifest.json`.
+- **Central Vault**: Every adopted skill lives in `~/.skill-vault/` (customizable, easy to back up or version-control with Git).
+- **Verified Real-Directory Sync**: Enabling a skill copies the real directory into the target path and verifies the full directory SHA-256 hash—so every agent sees a standard folder without symlink compatibility issues.
+- **Drift Detection & Two-Way Sync**: If a mounted target copy is modified locally, Skill Manager flags it as `drifted` instead of silently overwriting or deleting it. You can explicitly **push** from vault to target, **pull** updates back to the vault, or compare differences line by line.
+- **Strict Sidecar Metadata**: Skill Manager **never modifies `SKILL.md`** or any original file inside a skill folder. All manual summaries, AI summaries, notes, tags, and workflow profiles are stored separately in `vault-manifest.json`.
 
 ---
 
@@ -71,27 +72,34 @@ flowchart LR
 
 - **Unified Multi-Agent Discovery & Adoption**
   - Auto-detects installed global agent skill folders and recursively scans workspace roots for project-level skills.
-  - One-click atomic **Adopt**: moves unmanaged directories into the vault and seamlessly places symlinks back at their original paths.
+  - One-click **Adopt**: imports unmanaged directories into the vault with hash verification while keeping real directories in place.
   - Smart conflict handling: identical duplicates auto-deduplicate; differing versions can be compared via **Myers line-by-line diff** before choosing to rename, overwrite, or skip.
+  - Legacy symlink migration: detects old symbolic links in target directories and supports converting them to verified real directories.
 
-- **Human-Readable Summaries & Staleness Detection**
+- **Human-Readable Summaries via Prompt + MCP Workflow**
   - Three-tier fallback display: **Manual Summary → AI Summary → Native `SKILL.md` Description**.
   - Records the SHA-256 hash of `SKILL.md` when a summary is written — if the upstream skill changes, Skill Manager flags the summary as stale.
+  - Zero API keys required in the app: generate structured prompts (`SummaryPromptSheet`) directly for your preferred AI agent with 4 modes:
+    - **Incremental Organize** (newly added or unorganized skills)
+    - **Full Summarize & Group**
+    - **Summarize Only**
+    - **Group & Create Profiles Only**
   - Instant search across folder name, native description, manual/AI summaries, notes, and tags.
-  - Supports AI summary generation via OpenAI-compatible (including local Ollama / DeepSeek), Anthropic, and Google Gemini APIs (keys stored in macOS Keychain), or directly through your own MCP-connected AI agent.
 
 - **Workflow Profiles & Token Budget**
   - Group skills into reusable **Profiles** (e.g., *iOS Development*, *Frontend*, *Docs*) and switch an entire agent's active skill set in one click.
   - Real-time estimated **Token Budget** per skill and per target to keep your context window lean.
+  - Automatic cleanup: deleting a skill removes stale references from profiles and drops empty profiles automatically.
 
 - **Built-In Native MCP Server (`--mcp`)**
-  - The app binary ships with a zero-dependency **stdio JSON-RPC 2.0 MCP Server** exposing **10 tools**.
-  - Ask Claude Code, Cursor, Codex, or Antigravity in plain language to inspect your skills, switch profiles, toggle mounts, write summaries, or organize profiles automatically.
+  - The app binary ships with a zero-dependency **stdio JSON-RPC 2.0 MCP Server** exposing **13 tools** across 3 categories.
+  - Let Claude Code, Cursor, Codex, or Antigravity inspect your skills, adopt/delete skills, switch profiles, write summaries, or organize profiles automatically using natural language.
 
 - **Filesystem Safety First**
-  - **Never silently deletes**: Conflicting non-symlink directories are always moved to `~/.skill-vault/.trash/` with an in-app Trash Manager for preview and one-click restore.
-  - **Cross-volume hash verification**: Moving skills across volumes copies, verifies full directory SHA-256 hashes, then links — aborting cleanly on mismatch.
-  - **Self-healing & Live Sync**: Detects and cleans dangling symlinks without following targets, and watches disk changes in real time via macOS `FSEvents`.
+  - **Never silently deletes**: Conflicting or removed directories are moved to `~/.skill-vault/.trash/` with an in-app Trash Manager for preview and one-click restore.
+  - **Drift protection on unmount & delete**: Refuses to directly delete a target copy whose content hash differs from the vault unless explicitly confirmed (and still backs it up to `.trash`).
+  - **Cross-volume hash verification**: Copies, verifies full directory SHA-256 hashes, then cleans up — rolling back cleanly on mismatch.
+  - **Live Sync**: Watches disk changes in real time via macOS `FSEvents`.
 
 - **100% Native macOS Experience**
   - Built with pure **Swift 5.9+ / SwiftUI / `@Observable`** following Apple HIG — zero third-party Swift package dependencies.
@@ -156,7 +164,7 @@ swift test
 
 ## MCP Server Integration
 
-Skill Manager includes a built-in stdio MCP server (`skill-manager`) that shares the exact same safety layer (`VaultService` & `SymlinkManager`) as the desktop app. Changes made via MCP reflect immediately in the UI.
+Skill Manager includes a built-in stdio MCP server (`skill-manager`) that shares the exact same safety layer (`VaultService` & `DirectoryMountManager`) as the desktop app. Changes made via MCP reflect immediately in the UI.
 
 ### Client Configuration
 
@@ -176,15 +184,18 @@ Add the following to your MCP client configuration (Claude Code, Cursor, Codex, 
 > [!TIP]
 > If you use a custom vault directory instead of `~/.skill-vault`, pass `["--mcp", "--vault", "/path/to/your/vault"]` or set the `SKILL_MANAGER_VAULT` environment variable.
 
-### Built-In MCP Tools (10)
+### Built-In MCP Tools (13)
 
 | Category | Tool Name | Access | Description |
 | :--- | :--- | :---: | :--- |
-| **Mount Control** | `list_targets` | Read-only | Sync disk state and list all targets, mounted skills, token usage, and profiles |
-| **Mount Control** | `list_skills` | Read-only | Search vault skills by keyword, tag, target, or mount status |
-| **Mount Control** | `set_target_skills` | Write | Orchestrate a target's skills in `exact`, `add`, or `remove` mode (supports `dry_run`) |
-| **Mount Control** | `clear_target_skills` | Write | Losslessly unmount all managed skills from a target (unmanaged local folders are protected) |
-| **Mount Control** | `apply_profile` | Write | Apply a workflow profile to a target in `exact` or `additive` mode (supports `dry_run`) |
+| **Target Control** | `list_targets` | Read-only | Sync disk state and list all targets, mounted skills, token usage, and profiles |
+| **Target Control** | `list_skills` | Read-only | Search vault skills by keyword, tag, target, or mount status |
+| **Target Control** | `set_target_skills` | Write | Orchestrate a target's skills in `exact`, `add`, or `remove` mode (supports `dry_run`) |
+| **Target Control** | `clear_target_skills` | Write | Safely unmount all managed skills from a target (unmanaged local folders are protected) |
+| **Target Control** | `apply_profile` | Write | Apply a workflow profile to a target in `exact` or `additive` mode (supports `dry_run`) |
+| **Lifecycle & Profiles** | `add_skill` | Write | Import or adopt a local skill directory into the vault (hash-verified), with optional summary & profile assignment |
+| **Lifecycle & Profiles** | `delete_skill` | Write | Unmount synced copies, move vault directory to `.trash`, prune profile refs, and protect drifted copies by default |
+| **Lifecycle & Profiles** | `update_skill_profiles` | Write | Incrementally add/remove a single skill across existing or new profiles (drops empty profiles) |
 | **Summary & Grouping** | `list_skills_needing_summary` | Read-only | Find skills missing or having stale AI summaries (preserves manual summaries) |
 | **Summary & Grouping** | `get_skill_markdown` | Read-only | Read raw `SKILL.md` content and its SHA-256 hash |
 | **Summary & Grouping** | `update_skill_summaries` | Write | Batch-write AI summaries and baseline hashes into `vault-manifest.json` |
@@ -194,6 +205,7 @@ Add the following to your MCP client configuration (Claude Code, Cursor, Codex, 
 **Example prompts you can give your AI agent once connected:**
 - *"List all skills currently mounted on Cursor and tell me the total token overhead."*
 - *"Switch my Claude Code target to the Frontend profile (preview with dry_run first)."*
+- *"Adopt `~/Downloads/my-new-skill` into the vault, read its `SKILL.md`, write a concise summary, and assign it to the right profile."*
 - *"Find all skills missing a summary, read their `SKILL.md`, and write concise summaries back."*
 
 ---
@@ -204,21 +216,17 @@ Add the following to your MCP client configuration (Claude Code, Cursor, Codex, 
 | :--- | :--- |
 | `⌘R` | Rescan all targets and workspace roots |
 | `⇧⌘N` | Create a new workflow profile |
-| `⇧⌘G` | Open AI Summary & Smart Grouping sheet |
+| `⇧⌘G` | Open AI Summary & Smart Grouping prompt sheet |
 | `⌘↩` | Toggle preview between `SKILL.md` and file tree |
 | `⌘,` | Open Settings (`Vault` / `Paths` / `MCP`) |
 
 ---
 
-## Safety & Architecture
+## Safety Notes
 
-- **Why no App Sandbox?** Managing symlinks across `~/.claude`, `~/.cursor`, `~/.codex`, `~/.gemini`, and arbitrary local repositories requires unrestricted filesystem access without repetitive folder-permission dialogs.
+- **Why no App Sandbox?** Syncing real skill directories across `~/.claude`, `~/.cursor`, `~/.codex`, `~/.gemini`, and arbitrary local repositories requires unrestricted filesystem access without repetitive folder-permission dialogs.
 - **Zero mutation of source skills**: Every read of `SKILL.md` is strictly read-only. Metadata writes use atomic writes to `vault-manifest.json` with deterministic sorted JSON keys for clean Git syncing of your vault.
-- **Architecture & Development Docs**:
-  - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — Development workflow & milestone history
-  - [docs/PRD.md](docs/PRD.md) — Product requirements & design rationale
-  - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Layered architecture, data contracts & safety invariants
-  - [docs/DESIGN.md](docs/DESIGN.md) — macOS HIG UI specification
+- **No stored API keys**: Summarization and grouping run through your own MCP-connected AI agent via structured prompts — no third-party API keys are collected or stored.
 
 ---
 
